@@ -81,7 +81,7 @@ class BonusSummaryContext:
 
 def _character_context(ctx: BonusSummaryContext) -> CharacterStatContext:
     return CharacterStatContext(
-        role_models={},
+        role_models=ctx.roles_db,
         roles_db=ctx.roles_db,
         weapons_db=ctx.weapons_db,
         shape_areas=ctx.shape_areas,

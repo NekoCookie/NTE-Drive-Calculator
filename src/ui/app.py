@@ -34,11 +34,13 @@ from src.app.theme import (
 _BUNDLED_CONFIG_DIR = _PACKAGE_ROOT / "config"
 _ASSET_DIR = _PACKAGE_ROOT / "assets"
 _APP_ICON_PATH = _ASSET_DIR / "app_icon.ico"
+_DATA_ROOT_ENV = "NTE_DATA_ROOT"
 
 
 def _select_data_root() -> Path:
-    candidates = [_APP_DIR]
-    if getattr(sys, "frozen", False):
+    configured_data_root = os.environ.get(_DATA_ROOT_ENV, "").strip()
+    candidates = [Path(configured_data_root).expanduser()] if configured_data_root else [_APP_DIR]
+    if not configured_data_root and getattr(sys, "frozen", False):
         local_appdata = os.environ.get("LOCALAPPDATA")
         if local_appdata:
             candidates.append(Path(local_appdata) / "NTE Drive Calc")
@@ -53,6 +55,10 @@ def _select_data_root() -> Path:
             return base
         except Exception:
             continue
+    if configured_data_root:
+        raise RuntimeError(
+            f"无法使用 {_DATA_ROOT_ENV} 指定的数据目录：{configured_data_root}"
+        )
     raise RuntimeError("无法创建可写数据目录，请检查安装目录或用户权限。")
 
 

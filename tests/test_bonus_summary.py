@@ -1,5 +1,6 @@
 # 测试分配结果属性汇总与对比逻辑。
 import unittest
+from types import SimpleNamespace
 
 from src.features.allocation.bonus_summary import (
     BonusSummaryContext,
@@ -13,6 +14,17 @@ from src.features.allocation.bonus_summary import (
 
 
 class BonusSummaryTests(unittest.TestCase):
+    def test_context_reads_equipment_presentation_stat_and_weapon_catalogs(self):
+        window = SimpleNamespace(
+            roles_db={"A": {}},
+            weapons_db={"测试弧盘": {"level": 80}},
+            stats_config={"tape_main_stat_values": {"暴击率%": 30.0}},
+            scoring_engine=None,
+        )
+        ctx = BonusSummaryContext.from_window(window)
+        self.assertEqual({"暴击率%": 30.0}, ctx.stats_config["tape_main_stat_values"])
+        self.assertIn("测试弧盘", ctx.weapons_db)
+
     def test_split_loadout_sources_separates_tape_and_drives(self):
         tape, drives = split_loadout_sources(
             [
@@ -44,10 +56,19 @@ class BonusSummaryTests(unittest.TestCase):
 
     def test_bonus_rows_for_mode_character_includes_role_and_equipment(self):
         ctx = BonusSummaryContext(
-            roles_db={"A": {"sub_stats": {"生命值%": 10}}},
+            roles_db={"A": {
+                "level": 80,
+                "sub_stats": {"攻击力白值": 600},
+                "level_sub_stats": {"80": {"攻击力白值": 600}},
+                "weapon": {"name": "测试弧盘", "level": 80},
+            }},
             shape_areas={},
             stats_config={},
             stat_alias_mapping={},
+            weapons_db={"测试弧盘": {
+                "level": 80,
+                "level_sub_stats": {"80": {"攻击力白值": 400}},
+            }},
         )
         rows = bonus_rows_for_mode(
             ctx,
@@ -57,6 +78,26 @@ class BonusSummaryTests(unittest.TestCase):
             mode="character",
         )
         self.assertTrue(any(stat == "暴击率%" for stat, _value in rows))
+        self.assertIn(("总攻击力", 1063.0), rows)
+
+    def test_equipment_summary_includes_gold_crit_tape_main_stat(self):
+        ctx = BonusSummaryContext(
+            roles_db={},
+            shape_areas={},
+            stats_config={"tape_main_stat_values": {"暴击率%": 30.0}},
+            stat_alias_mapping={},
+        )
+        rows = bonus_rows_for_mode(
+            ctx,
+            "A",
+            {
+                "main_stats": "暴击率%",
+                "quality": "Gold",
+                "sub_stats": {"暴击率%": 10.0},
+            },
+            [{"shape_id": "H_3", "sub_stats": {"暴击率%": 3.0}}],
+        )
+        self.assertIn(("暴击率%", 43.0), rows)
 
     def test_merge_bonus_row_lists_sums_same_stat(self):
         ctx = BonusSummaryContext({}, {}, {}, {})

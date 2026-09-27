@@ -86,7 +86,7 @@ def fallback_tape_main_value(main_stat: Any, quality: Any, stats_config: dict[st
         return stat_number_value(configured[name]) * coef
     if name == "暴击伤害%":
         return 60.0 * coef
-    if name == "暴击率":
+    if name.rstrip("%") == "暴击率":
         return 30.0 * coef
     if name in {"攻击力%", "防御力%", "生命值%"}:
         return 37.5 * coef
@@ -153,14 +153,14 @@ def _model_role_panel_stats(model_role: dict[str, Any]) -> tuple[StatTotals, int
 def _weapon_stats(weapon: dict[str, Any]) -> StatTotals:
     if not isinstance(weapon, dict):
         return {}
-    stats = dict(weapon.get("sub_stats", {}) or {})
-    if stats:
-        return stats
     try:
         level = int(weapon.get("level"))
     except (TypeError, ValueError):
         level = None
-    return _stats_at_level(weapon, level)
+    level_stats = _stats_at_level(weapon, level)
+    if level_stats:
+        return level_stats
+    return dict(weapon.get("sub_stats", {}) or {})
 
 
 def resolve_panel_weapon(ctx: CharacterStatContext, role_name: str, model_role: dict[str, Any]) -> tuple[str, StatTotals]:
@@ -170,6 +170,12 @@ def resolve_panel_weapon(ctx: CharacterStatContext, role_name: str, model_role: 
         return custom_name, _weapon_stats(weapon) if isinstance(weapon, dict) else {}
     weapon = model_role.get("weapon", {}) if isinstance(model_role, dict) else {}
     name = str(weapon.get("name", "") or "") if isinstance(weapon, dict) else ""
+    template = (ctx.weapons_db or {}).get(name, {})
+    if name and isinstance(template, dict) and template:
+        selected = dict(template)
+        if isinstance(weapon, dict) and weapon.get("level") is not None:
+            selected["level"] = weapon["level"]
+        return name, _weapon_stats(selected)
     return name, _weapon_stats(weapon)
 
 

@@ -106,6 +106,8 @@ class StaticGameDatabaseTests(unittest.TestCase):
         self.assertGreater(len(catalog.roles_db), 0)
         self.assertGreater(len(catalog.sets_db), 0)
         self.assertGreater(len(catalog.shapes_db), 0)
+        self.assertEqual(660.0, catalog.roles_db["残虹"]["sub_stats"]["攻击力白值"])
+        self.assertEqual("噬心诡刃", catalog.roles_db["残虹"]["weapon"]["name"])
 
     def test_legacy_calculation_catalog_includes_custom_role_for_step_two(self):
         from src.services.custom_character_service import (

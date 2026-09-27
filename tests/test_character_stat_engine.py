@@ -45,6 +45,18 @@ class CharacterStatEngineTests(unittest.TestCase):
         self.assertEqual(15.0, panel.totals["暴击率"])
         self.assertNotIn("攻击力%", panel.totals)
 
+    def test_default_weapon_uses_role_selected_level_from_weapon_catalog(self):
+        ctx = self._context()
+        ctx.role_models["测试角色"]["weapon"] = {"name": "自定义弧盘", "level": 20}
+        ctx.weapons_db["自定义弧盘"]["level_sub_stats"]["20"] = {
+            "攻击力白值": 80,
+            "暴击伤害%": 8,
+        }
+        panel = build_character_panel(ctx, "测试角色")
+        self.assertEqual("自定义弧盘", panel.weapon_name)
+        self.assertEqual(180.0, panel.totals["总攻击力"])
+        self.assertEqual(8.0, panel.totals["暴击伤害%"])
+
     def test_custom_weapon_overrides_model_weapon_for_execution(self):
         panel = build_character_panel(self._context(custom_weapons={"测试角色": "自定义弧盘"}), "测试角色")
         self.assertEqual("自定义弧盘", panel.weapon_name)
@@ -73,6 +85,16 @@ class CharacterStatEngineTests(unittest.TestCase):
         # The saved snapshot value is authoritative; do not substitute the old
         # generic Gold fallback of 37.5%.
         self.assertEqual(168.75, panel.totals["总攻击力"])
+
+    def test_gold_crit_tape_main_stat_falls_back_to_thirty_percent(self):
+        ctx = self._context()
+        ctx.stats_config.clear()
+        panel = build_character_panel(
+            ctx,
+            "测试角色",
+            tape={"main_stats": "暴击率%", "quality": "Gold"},
+        )
+        self.assertEqual(30.0, panel.totals["暴击率%"])
 
     def test_conditional_weapon_skill_is_not_a_panel_stat(self):
         panel = build_character_panel(self._context(), "测试角色")

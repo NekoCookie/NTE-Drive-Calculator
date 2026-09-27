@@ -36,6 +36,57 @@ class LegacyAllocationStaticCatalog:
     board_matrices: dict[str, list[list[int]]]
 
 
+def _maximum_growth(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    if not rows:
+        return {}
+    return max(rows, key=lambda row: (int(row["level"]), int(row["breakthrough_stage"])))
+
+
+def _panel_model(
+    static_dao: StaticGameDataDao,
+    character_id: int,
+    account_profiles: dict[int, dict[str, Any]],
+    fork_names: dict[str, str],
+) -> dict[str, Any]:
+    graduation = static_dao.get_character_graduation_template(character_id) or {}
+    profile = account_profiles.get(character_id) or graduation.get("profile") or {}
+    growth_rows = static_dao.list_character_panel_growth(character_id)
+    wanted = (
+        int(profile.get("character_level") or 0),
+        int(profile.get("breakthrough_stage") or 0),
+    )
+    growth = next(
+        (
+            row
+            for row in growth_rows
+            if (int(row["level"]), int(row["breakthrough_stage"])) == wanted
+        ),
+        _maximum_growth(growth_rows),
+    )
+    if not growth:
+        return {}
+    level = int(growth["level"])
+    stats = {
+        "生命白值": float(growth["hp_base"]),
+        "攻击力白值": float(growth["atk_base"]),
+        "防御力白值": float(growth["def_base"]),
+        "暴击率%": 5.0,
+        "暴击伤害%": 50.0,
+    }
+    fork_name = fork_names.get(str(profile.get("fork_id") or ""), "")
+    weapon = (
+        {"name": fork_name, "level": int(profile.get("fork_level") or 0)}
+        if fork_name
+        else {}
+    )
+    return {
+        "level": level,
+        "sub_stats": stats,
+        "level_sub_stats": {str(level): stats},
+        "weapon": weapon,
+    }
+
+
 def _shape_matrix(shape: dict[str, Any]) -> list[list[int]]:
     cells = list(shape.get("cells") or [])
     xs = [int(cell["x"]) for cell in cells]
@@ -86,6 +137,13 @@ def build_legacy_allocation_static_catalog(
     sets_db: dict[str, dict[str, Any]] = {}
     shapes_db: dict[str, DriveShape] = {}
     board_matrices: dict[str, list[list[int]]] = {}
+    account_profiles: dict[int, dict[str, Any]] = {}
+    if user_database_path is not None and Path(user_database_path).is_file():
+        with UserDataDao(user_database_path) as user_dao:
+            account_profiles = {
+                int(profile["character_id"]): profile
+                for profile in user_dao.list_character_profiles()
+            }
     with StaticGameDataDao() as static_dao:
         characters = static_dao.list_role_template_characters()
         for suit in static_dao.list_suits():
@@ -148,6 +206,7 @@ def build_legacy_allocation_static_catalog(
                 "extra_shape_buffs": extra_shape_buffs,
                 "weights": dict(scoring_role.get("weights") or {}),
                 "main_weights": dict(scoring_role.get("main_weights") or {}),
+                **_panel_model(static_dao, character_id, account_profiles, fork_names),
             }
             board = [[-1] * 5 for _ in range(5)]
             for cell in plan.get("cells") or ():
