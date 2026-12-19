@@ -9,13 +9,18 @@ geometry without sending real input.
 
 from __future__ import annotations
 
+from src.integrations.vision.capture_files import (
+    capture_output_lease, create_capture_directory, freeze_capture_stage,
+    prepare_capture_publication, publish_capture_files,
+)
+
 import math
 import os
-import shutil
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
+from src.integrations.runtime.operation_guard import bind_stop_guard
 
 import cv2
 import numpy as np
@@ -24,6 +29,7 @@ from src.integrations.vision.mouse_scan_input import (
     MouseInputRandomization as MouseInputRandomization,
     MouseScanInput,
     PyAutoGuiMouseScanInput,
+    inventory_top_reset_swipe_points,
 )
 from src.integrations.vision.mouse_scan_grid import (
     MouseGridOccupancy,
@@ -35,10 +41,10 @@ from src.integrations.vision.mouse_scan_capture import (
     MouseFrameProvider,
 )
 from src.integrations.vision.mouse_scan_telemetry import MouseScanPageMetric, MouseScanTelemetry
-from src.scanner.window_capture import WindowRect, game_content_rect
+from src.integrations.vision.mouse_state_sync import MouseStateSyncResult
+from src.integrations.vision.window_capture import WindowRect, game_content_rect
 from src.utils.logger import logger
 from src.utils.perf import log_perf
-
 
 def _round_half_up(value: float) -> int:
     return int(math.floor(float(value) + 0.5))
@@ -132,11 +138,13 @@ class MouseInventoryLayout:
         )
 
     def page_slots(self, total_items: int) -> tuple[tuple[MouseScanSlot, ...], ...]:
-        """Build ordered pages: four rows initially, then three new rows.
+        """Build a count-frozen capture plan with a bottom-aligned final page.
 
         Scrolling moves the previously scanned fourth row into the first
         visible row.  Later pages therefore skip row zero and capture rows one
-        through three.
+        through three.  The game's final partial viewport snaps to the grid
+        bottom instead of preserving that overlap.  The supplied inventory
+        total determines those final coordinates without frame-wide detection.
         """
 
         total = int(total_items)
@@ -147,11 +155,14 @@ class MouseInventoryLayout:
         page = 0
         while next_index <= total:
             start_row = 0 if page == 0 else 1
+            capacity = (self.visible_rows - start_row) * self.columns
+            remaining = total - next_index + 1
+            if remaining <= capacity:
+                pages.append(self._bottom_aligned_final_slots(total, next_index, page))
+                break
             page_slots: list[MouseScanSlot] = []
             for row in range(start_row, self.visible_rows):
                 for column in range(self.columns):
-                    if next_index > total:
-                        break
                     page_slots.append(
                         MouseScanSlot(
                             index=next_index,
@@ -161,11 +172,30 @@ class MouseInventoryLayout:
                         )
                     )
                     next_index += 1
-                if next_index > total:
-                    break
             pages.append(tuple(page_slots))
             page += 1
         return tuple(pages)
+
+    def _bottom_aligned_final_slots(
+        self,
+        total_items: int,
+        first_index: int,
+        page: int,
+    ) -> tuple[MouseScanSlot, ...]:
+        """Map the remaining logical items into the terminal four-row viewport."""
+
+        total_rows = math.ceil(int(total_items) / self.columns)
+        first_visible_row = max(0, total_rows - self.visible_rows)
+        slots: list[MouseScanSlot] = []
+        for index in range(int(first_index), int(total_items) + 1):
+            item_row, column = divmod(index - 1, self.columns)
+            row = item_row - first_visible_row
+            if not 0 <= row < self.visible_rows:
+                raise ValueError("末页计划超出可见库存网格")
+            slots.append(
+                MouseScanSlot(index=index, page=page, row=row, column=column)
+            )
+        return tuple(slots)
 
     def nearest_visible_row(self, center_y: float, target_width: int, target_height: int) -> int:
         """Return the closest visible grid row for a tracked item center."""
@@ -265,6 +295,7 @@ class MouseInventoryScanner:
         input_driver: MouseScanInput | None = None,
         input_speed_profile: str = INPUT_SPEED_PROFILE,
         sleep_fn: Callable[[float], None] = time.sleep,
+        operation_guard: Callable[[str], None] | None = None,
     ) -> None:
         self.output_dir = str(output_dir)
         self.capture_dir = self.output_dir
@@ -287,12 +318,13 @@ class MouseInventoryScanner:
             disable_pyautogui_pause = False
         else:
             raise ValueError(f"不支持的鼠标扫描输入 profile：{input_speed_profile}")
+        self._stopped = False
         self._input = input_driver or PyAutoGuiMouseScanInput(
             randomization=randomization,
             sleep_fn=sleep_fn,
             disable_pyautogui_pause=disable_pyautogui_pause,
+            operation_guard=bind_stop_guard(operation_guard, lambda: self._stopped),
         )
-        self._stopped = False
         self._closed = False
         self._target_hwnd: int | None = None
         self._target_rect: WindowRect | None = None
@@ -316,29 +348,18 @@ class MouseInventoryScanner:
         finally:
             self._frame_provider.close()
 
-    def _clear_output_images(self) -> None:
-        image_exts = {".png", ".jpg", ".jpeg", ".bmp"}
-        for path in Path(self.output_dir).iterdir():
-            if path.is_file() and path.suffix.lower() in image_exts:
-                path.unlink()
-
     def _prepare_temp_output(self) -> None:
-        capture_dir = Path(self.output_dir) / "temp"
-        if capture_dir.exists():
-            shutil.rmtree(capture_dir)
-        capture_dir.mkdir(parents=True, exist_ok=True)
-        self.capture_dir = str(capture_dir)
+        self.capture_dir = create_capture_directory(self.output_dir)
 
     def _commit_temp_output(self) -> None:
-        capture_dir = Path(self.capture_dir)
-        if capture_dir.resolve() == Path(self.output_dir).resolve():
-            return
-        self._clear_output_images()
-        for source in sorted(capture_dir.iterdir()):
-            if source.is_file():
-                shutil.move(str(source), str(Path(self.output_dir) / source.name))
-        shutil.rmtree(capture_dir)
-        self.capture_dir = self.output_dir
+        # 独立截图调用也使用精确发布；正式 Calc 流水线等待 DB 授权，不调用此入口。
+        with capture_output_lease(self.output_dir):
+            count = len(list(Path(self.capture_dir).glob("raw_drive_*.png")))
+            stage = freeze_capture_stage(self.output_dir, self.capture_dir, count)
+            result = publish_capture_files(prepare_capture_publication(stage))
+            if result.status != "published":
+                raise RuntimeError(result.message or "截图整理未完成，请核对本次暂存。")
+            self.capture_dir = self.output_dir
 
     def start_scan(
         self,
@@ -357,6 +378,8 @@ class MouseInventoryScanner:
         self._row_offset_px = 0
 
         self._sleep(self.TAKEOVER_COUNTDOWN_SECONDS)
+        initial = self._capture_frame(freeze=True)
+        self._drag_inventory_list_to_top(initial)
         initial = self._capture_frame(freeze=True)
         self.layout, preflight = self.layout.calibrate_initial_frame(initial.image, total)
         telemetry = MouseScanTelemetry(
@@ -612,6 +635,29 @@ class MouseInventoryScanner:
         current_frame = self._capture_frame()
         return current_frame, 0, 0, False
 
+    def _drag_inventory_list_to_top(self, frame: MouseCapturedFrame) -> None:
+        """Reset the list with the incremental scanner's swipe in reverse."""
+
+        if self._stopped:
+            raise MouseInventoryScanError("扫描已停止")
+        left, top, width, height = game_content_rect(
+            frame.rect.width,
+            frame.rect.height,
+            (self.layout.base_width, self.layout.base_height),
+        )
+        start, end = inventory_top_reset_swipe_points(
+            left=frame.rect.left + left,
+            top=frame.rect.top + top,
+            width=width,
+            height=height,
+        )
+        self._input.drag(
+            start,
+            end,
+            hold_seconds=0.3,
+            duration_seconds=0.6,
+        )
+
     @classmethod
     def _scroll_amounts_for_flip(cls, flip_number: int) -> tuple[int, ...]:
         if int(flip_number) <= 0:
@@ -666,7 +712,8 @@ class MouseInventoryScanner:
         total_drives: int,
         state_changes: list[dict],
         action_mode: str = "default",
-    ) -> int:
+        *, check_current=None,
+    ) -> MouseStateSyncResult:
         del action_mode
         from src.integrations.vision.mouse_state_sync import MouseEquipmentStateSync
         from src.integrations.vision.equipment_state_detection import right_panel_button_state_from_image
@@ -675,6 +722,7 @@ class MouseInventoryScanner:
             self,
             state_detector=right_panel_button_state_from_image,
             sleep_fn=self._sleep,
+            check_current=check_current,
         )
         return sync.sync(total_drives, state_changes)
 
@@ -697,9 +745,9 @@ class MouseInventoryScanner:
         ]
         if roi.size == 0:
             return False
-        b = roi[:, :, 0].astype(np.int16)
-        g = roi[:, :, 1].astype(np.int16)
-        r = roi[:, :, 2].astype(np.int16)
+        b: np.ndarray = roi[:, :, 0].astype(np.int16)
+        g: np.ndarray = roi[:, :, 1].astype(np.int16)
+        r: np.ndarray = roi[:, :, 2].astype(np.int16)
         fraction = float(((r > 150) & (b > 105) & (g < 125) & ((r - g) > 55) & ((b - g) > 25)).mean())
         return fraction >= self.SELECTED_PINK_FRACTION
 

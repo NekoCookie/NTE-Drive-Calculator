@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from src.domain.drive_layout import (
+from src.domain.equipment.geometry.drive_layout import (
     extract_drive_blocks_from_state,
     extract_tape_filters_from_state,
 )
@@ -160,6 +160,7 @@ def plan_role_assembly_from_observations(
                 }
             )
 
+    # complete 只表示本次装配目标均可定位；它不是正式背包完整性或原生 UID 证据。
     planned_roles = [plan["role_name"] for plan in plans if plan.get("role_name")]
     missing = [role for role in required if role not in set(planned_roles)]
     return {
@@ -633,19 +634,12 @@ def plan_role_assembly_from_role_list_roster(
     screen_size: tuple[int, int] | None = None,
     content_rect: tuple[int, int, int, int] | None = None,
     current_index: int | None = None,
-    cloud_nte_mode: bool = False,
 ) -> dict[str, Any]:
     """Plan descending assembly through the role list's remembered position."""
 
     required = [str(role) for role in required_roles if str(role).strip()]
-    entry = map_role_navigation_controls(
-        screen_size,
-        content_rect,
-        cloud_nte_mode=cloud_nte_mode,
-    )
-    role_list_entry = map_role_list_mouse_entry(
-        screen_size, content_rect, cloud_nte_mode=cloud_nte_mode
-    )
+    entry = map_role_navigation_controls(screen_size, content_rect)
+    role_list_entry = map_role_list_mouse_entry(screen_size, content_rect)
     roster = [str(role) for role in role_roster.get("roles", []) if str(role).strip()]
     role_positions = {
         str(role): int(index)

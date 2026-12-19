@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sys
+from contextlib import closing
 from pathlib import Path
 
 
@@ -13,14 +14,30 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from tools.game_data.static_database_build_support import *
 from tools.game_data.static_database_character_imports import CharacterImportMixin
+from tools.game_data.static_database_blueprint_imports import BlueprintImportMixin
+from tools.game_data.static_database_buff_imports import BuffImportMixin
 from tools.game_data.static_database_equipment_imports import EquipmentImportMixin
 from tools.game_data.static_database_combat_imports import CombatImportMixin
+from tools.game_data.static_database_catalog_imports import CatalogImportMixin
+from tools.game_data.static_database_encounter_imports import EncounterImportMixin
+from tools.game_data.static_database_progression_imports import ProgressionImportMixin
+
+
+RELEASE_DATABASE_PATH = PROJECT_ROOT / "data" / "game_static.sqlite3"
+PREVIOUS_RELEASE_DATABASE_PATH = (
+    PROJECT_ROOT / "build" / "previous" / "data" / "game_static.sqlite3"
+)
 
 
 class StaticDatabaseBuilder(
     CharacterImportMixin,
+    BlueprintImportMixin,
+    BuffImportMixin,
     EquipmentImportMixin,
     CombatImportMixin,
+    CatalogImportMixin,
+    EncounterImportMixin,
+    ProgressionImportMixin,
 ):
     def __init__(
         self,
@@ -37,39 +54,33 @@ class StaticDatabaseBuilder(
         self.dataset_id = dataset_id
         self.as_of = as_of
         self.overrides_path = overrides_path
+        self.combat_blueprint_root = content_root
         self.include_source_payloads = include_source_payloads
         self.rows: dict[str, dict[str, Any]] = {}
         self.source_row_ids: dict[tuple[str, str], int] = {}
         self.awaken_rows: dict[int, tuple[dict[str, Any], int]] = {}
+        self.character_effect_curve_rows: list[tuple[str, str, dict[str, Any], int]] = []
 
     def build(self) -> dict[str, Any]:
         for schema_path in SCHEMA_PATHS:
             self.connection.executescript(schema_path.read_text(encoding="utf-8"))
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        self.connection.execute(
-            "INSERT INTO schema_migration VALUES (2, ?)",
-            (now,),
+        self.connection.executemany(
+            "INSERT INTO schema_migration VALUES (?, ?)",
+            (
+                (int(path.name.split("_", 1)[0]), now)
+                for path in SCHEMA_PATHS
+            ),
         )
-        self.connection.execute("INSERT INTO schema_migration VALUES (3, ?)", (now,))
-        self.connection.execute("INSERT INTO schema_migration VALUES (4, ?)", (now,))
-        self.connection.execute("INSERT INTO schema_migration VALUES (5, ?)", (now,))
-        self.connection.execute("INSERT INTO schema_migration VALUES (6, ?)", (now,))
-        self.connection.execute("INSERT INTO schema_migration VALUES (7, ?)", (now,))
-        self.connection.execute("INSERT INTO schema_migration VALUES (8, ?)", (now,))
-        self.connection.execute("INSERT INTO schema_migration VALUES (9, ?)", (now,))
-        self.connection.execute("INSERT INTO schema_migration VALUES (10, ?)", (now,))
-        self.connection.execute("INSERT INTO schema_migration VALUES (11, ?)", (now,))
-        self.connection.execute("INSERT INTO schema_migration VALUES (12, ?)", (now,))
-        self.connection.execute("INSERT INTO schema_migration VALUES (13, ?)", (now,))
-        self.connection.execute("INSERT INTO schema_migration VALUES (14, ?)", (now,))
-        self.connection.execute("INSERT INTO schema_migration VALUES (15, ?)", (now,))
-        self.connection.execute("INSERT INTO schema_migration VALUES (16, ?)", (now,))
         self.connection.execute(
             "INSERT INTO dataset VALUES (?, ?, ?)",
             (self.dataset_id, IMPORTER_VERSION, now),
         )
+        self.connection.execute("INSERT INTO dataset_scope VALUES (?, 'game')", (self.dataset_id,))
         self._mirror_sources()
         self._mirror_awaken_sources()
+        self._mirror_character_effect_curve_sources()
+        self._select_role_rows()
         self._import_characters()
         self._import_character_awakens()
         self._import_character_panel_growth()
@@ -77,9 +88,12 @@ class StaticDatabaseBuilder(
         self._import_skill_damage()
         self._import_combat_context()
         self._import_enemy_combat_profiles()
+        self._import_roguelike_modifiers()
         self._import_monster_instance_profiles()
         self._import_abyss_bindings()
         self._import_equipment_attributes()
+        self._import_official_character_shape_bonuses()
+        self._import_character_likeability_bonuses()
         self._import_equipment_shapes()
         self._import_equipment_suits()
         self._import_equipment_items()
@@ -87,6 +101,15 @@ class StaticDatabaseBuilder(
         self._import_equipment_plans()
         self._import_default_character_weights()
         self._import_forks()
+        self._import_combat_catalogs()
+        self._import_combat_curves()
+        self._import_combat_blueprints()
+        self._import_buff_definitions()
+        self._import_fork_permanent_properties()
+        self._import_encounter_catalogs()
+        self._import_progression_catalog()
+        from tools.game_data.static_database_suit_permanent import populate_suit_permanent
+        populate_suit_permanent(self.connection)
         violations = [tuple(row) for row in self.connection.execute("PRAGMA foreign_key_check")]
         if violations:
             raise StaticDatabaseError(f"发现外键错误：{violations[:10]}")
@@ -107,6 +130,36 @@ def render_report(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def backup_existing_release_database(output: Path, backup: Path) -> None:
+    """以 SQLite 一致性备份保存既有库，完整性通过后原子替换备份。"""
+
+    output = output.expanduser().resolve()
+    backup = backup.expanduser().resolve()
+    if backup == output:
+        raise ValueError("静态数据库备份路径不能与输出路径相同")
+    if not output.is_file():
+        return
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    handle, backup_name = tempfile.mkstemp(
+        prefix=f".{backup.name}.", suffix=".tmp", dir=backup.parent
+    )
+    os.close(handle)
+    backup_temporary = Path(backup_name)
+    try:
+        with (
+            closing(sqlite3.connect(f"{output.as_uri()}?mode=ro", uri=True)) as source,
+            closing(sqlite3.connect(backup_temporary)) as destination,
+        ):
+            source.backup(destination)
+            integrity = destination.execute("PRAGMA integrity_check").fetchone()
+            if integrity is None or integrity[0] != "ok":
+                raise RuntimeError(f"发行静态库备份完整性检查失败：{integrity}")
+        os.replace(backup_temporary, backup)
+    except BaseException:
+        backup_temporary.unlink(missing_ok=True)
+        raise
+
+
 def build_database(
     source: Path,
     output: Path,
@@ -116,15 +169,20 @@ def build_database(
     as_of: date,
     overrides_path: Path = DEFAULT_OVERRIDES,
     config_dir: Path = PROJECT_ROOT / "config",
-    release_shape_defaults_database: Path | None = None,
+    backup_existing_to: Path | None = None,
     include_source_payloads: bool = True,
     manifest_path: Path | None = None,
+    builder_type: type[StaticDatabaseBuilder] = StaticDatabaseBuilder,
+    populate_templates: bool = True,
+    export_quality_config: Path | None = None,
 ) -> dict[str, Any]:
     content_root = resolve_content_root(source)
     output = output.expanduser().resolve()
     report_dir = report_dir.expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     report_dir.mkdir(parents=True, exist_ok=True)
+    if backup_existing_to is not None:
+        backup_existing_release_database(output, backup_existing_to)
     handle, temporary_name = tempfile.mkstemp(
         prefix=f".{output.name}.", suffix=".tmp", dir=output.parent
     )
@@ -134,7 +192,7 @@ def build_database(
         connection = sqlite3.connect(temporary)
         try:
             connection.execute("PRAGMA foreign_keys = ON")
-            builder = StaticDatabaseBuilder(
+            builder = builder_type(
                 connection,
                 content_root,
                 dataset_id=dataset_id,
@@ -142,37 +200,33 @@ def build_database(
                 overrides_path=overrides_path,
                 include_source_payloads=include_source_payloads,
             )
+            if export_quality_config is not None:
+                from tools.game_data.static_export_quality import reviewed_blueprint_gaps
+                quality_config = json.loads(export_quality_config.read_text(encoding="utf-8"))
+                if quality_config.get("dataset_id") != dataset_id:
+                    raise StaticDatabaseError("解包质量配置 dataset 不一致")
+                builder.reviewed_blueprint_gaps = reviewed_blueprint_gaps(quality_config)
             counts = builder.build()
+            fork_permanent_property_audit = tuple(
+                builder.fork_permanent_property_audit
+            )
             try:
                 from .build_graduation_templates import (
-                    populate_logical_character_shape_bonuses,
                     populate_graduation_templates,
                 )
             except ImportError:
                 from build_graduation_templates import (
-                    populate_logical_character_shape_bonuses,
                     populate_graduation_templates,
                 )
-            counts["logical_character_shape_bonus"] = populate_logical_character_shape_bonuses(
-                connection,
-                config_dir=config_dir.expanduser().resolve(),
-                release_defaults_database=release_shape_defaults_database,
-            )
-            counts["logical_character_shape_bonus_property"] = int(
-                connection.execute(
-                    "SELECT COUNT(*) FROM logical_character_shape_bonus_property"
-                ).fetchone()[0]
-            )
-            counts["character_shape_bonus"] = 0
-            counts["character_shape_bonus_property"] = 0
-            connection.commit()
             counts["character_graduation_template"] = populate_graduation_templates(
                 connection,
                 database_path=temporary,
                 config_dir=config_dir.expanduser().resolve(),
-            )
+            ) if populate_templates else 0
         finally:
             connection.close()
+        from tools.game_data.build_analysis_catalogs import populate_analysis_catalogs
+        counts["battle_analysis_catalog"] = populate_analysis_catalogs(temporary)
         os.replace(temporary, output)
     except BaseException:
         temporary.unlink(missing_ok=True)
@@ -186,14 +240,30 @@ def build_database(
         "database_sha256": file_sha256(output),
         "source_payloads_included": include_source_payloads,
         "database_counts": counts,
+        "fork_permanent_property_audit": fork_permanent_property_audit,
+        "excluded_roles": getattr(builder, "excluded_roles", []),
+        "unavailable_likeability": getattr(builder, "unavailable_likeability", []),
         "foreign_key_violations": [],
+        "graduation_template_gaps": [],
     }
+    if populate_templates:
+        with closing(sqlite3.connect(output)) as audit:
+            report["graduation_template_gaps"] = graduation_template_gaps(audit)
     (report_dir / "static_database_report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     (report_dir / "static_database_report.md").write_text(
         render_report(report), encoding="utf-8"
+    )
+    (report_dir / "fork_permanent_property_audit.json").write_text(
+        json.dumps(
+            fork_permanent_property_audit,
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
     )
     if manifest_path is not None:
         write_static_manifest(output, manifest_path)
@@ -209,13 +279,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--as-of", type=date.fromisoformat, default=date.today())
     parser.add_argument("--overrides", type=Path, default=DEFAULT_OVERRIDES)
     parser.add_argument("--config-dir", type=Path, default=PROJECT_ROOT / "config")
+    parser.add_argument("--export-quality-config", type=Path,
+                        help="隔离经审查的特定蓝图缺口，仍保留来源哈希与未知状态")
     parser.add_argument(
-        "--release-shape-defaults-database",
+        "--backup-existing-to",
         type=Path,
-        help=(
-            "从确认的上一发行静态库继承仍可映射的角色额外形状默认值；"
-            "不会读取账号或共享覆盖"
-        ),
+        help="覆盖输出前原子备份现有发行静态库。",
     )
     parser.add_argument(
         "--manifest",
@@ -232,6 +301,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    output = args.output.expanduser().resolve()
+    backup_existing_to = args.backup_existing_to
+    if backup_existing_to is None and output == RELEASE_DATABASE_PATH.resolve():
+        backup_existing_to = PREVIOUS_RELEASE_DATABASE_PATH
     report = build_database(
         args.source,
         args.output,
@@ -240,9 +313,10 @@ def main() -> int:
         as_of=args.as_of,
         overrides_path=args.overrides,
         config_dir=args.config_dir,
-        release_shape_defaults_database=args.release_shape_defaults_database,
+        backup_existing_to=backup_existing_to,
         include_source_payloads=not args.omit_source_payloads,
         manifest_path=args.manifest,
+        export_quality_config=args.export_quality_config,
     )
     print(f"SQLite: {Path(args.output).resolve()}")
     print(f"Report: {Path(args.report_dir).resolve()}")

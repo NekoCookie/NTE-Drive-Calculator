@@ -4,9 +4,31 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
+
+from tools.release.managed_paths import plain_member_stat
+
+
+def select_output_root(source_root: Path, requested: Path | None) -> Path:
+    """默认输出不变；显式候选仅归 build 子目录，校验联接身份后再创建。"""
+    raw = source_root if requested is None else requested.expanduser()
+    if ".." in raw.parts:
+        raise ValueError("输出根不得包含上级路径。")
+    output = raw.absolute()  # 不先 resolve：重解析点必须仍可由 lstat 识别。
+    parent = source_root / "build"
+    if requested is not None and (output == parent or not output.is_relative_to(parent)):
+        raise ValueError("显式输出根只支持 build 下的明确子目录；默认仍为仓库根。")
+    try:
+        info = plain_member_stat(source_root, output)
+    except FileNotFoundError:
+        output.mkdir(parents=True, exist_ok=True)
+        info = plain_member_stat(source_root, output)
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("输出根不是普通目录。")
+    return output
 
 
 def configure_utf8_console() -> None:
@@ -56,35 +78,10 @@ def run(cmd: list[str], cwd: Path) -> None:
     subprocess.run(cmd, cwd=str(cwd), check=True)
 
 
-def choose_build_mode(
-    *,
-    skip_workshop_sync: bool = False,
-    require_workshop_sync: bool = False,
-    has_explicit_choice: bool = False,
-) -> tuple[bool, bool]:
-    if has_explicit_choice or skip_workshop_sync or require_workshop_sync:
-        return skip_workshop_sync, require_workshop_sync
-    if running_in_automation():
-        return True, False
-
-    info("\n请选择打包模式：")
-    info("1. 普通模式")
-    info("2. 开发者模式")
-    try:
-        choice = input("请输入 1 或 2，直接回车默认为 1: ").strip()
-    except EOFError:
-        choice = "1"
-    if choice != "2":
-        return True, False
-    return False, True
-
-
-def choose_missing_api_key_action() -> str:
-    info("\n未在 .env 或环境变量中找到 WORKSHOP_API_KEY。")
-    info("1. 手动输入")
-    info("2. 进入普通模式（跳过权重同步）")
-    try:
-        choice = input("请输入 1 或 2，直接回车默认为 2: ").strip()
-    except EOFError:
-        choice = "2"
-    return "manual" if choice == "1" else "normal"
+def artifact_size_bytes(path: Path) -> int:
+    """只统计文件逻辑字节；EXE 直接读取大小，目录汇总，不代表分配磁盘空间。"""
+    if path.is_file():
+        return path.stat().st_size
+    if path.is_dir():
+        return sum(member.stat().st_size for member in path.rglob("*") if member.is_file())
+    raise FileNotFoundError(path)

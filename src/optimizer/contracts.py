@@ -12,8 +12,8 @@ from typing import Any, Literal, NotRequired, TypedDict
 from src.models.equipment import Drive, Tape
 
 
-StrategyMode = Literal["role_priority", "global_optimal"]
-STRATEGY_MODES: tuple[StrategyMode, ...] = ("role_priority", "global_optimal")
+StrategyMode = Literal["role_priority"]
+STRATEGY_MODES: tuple[StrategyMode, ...] = ("role_priority",)
 
 PLAN_VALID = "valid"
 PLAN_BLUEPRINT = "blueprint"
@@ -32,6 +32,7 @@ EQUIP_DISPLAY_NAME = "display_name"
 EQUIP_SHAPE_ID = "shape_id"
 EQUIP_SET_NAME = "set_name"
 EQUIP_MAIN_STATS = "main_stats"
+EQUIP_MAIN_VALUE = "main_value"
 EQUIP_SUB_STATS = "sub_stats"
 EQUIP_QUALITY = "quality"
 EQUIP_SCORE = "score"

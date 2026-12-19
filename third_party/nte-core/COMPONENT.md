@@ -1,16 +1,12 @@
 # nte-core 组件记录
 
-- 上游项目：`kongbaiz/nte-dps-toolkit`
-- 当前二进制版本：`0.3.9`（`nte-core version --json`）
-- 上游发布：`v0.3.9-build-119-e87d7a4`
-- 上游提交：`e87d7a405115f071d2a52a103a2ebcccaacfe0a3`
-- 发布压缩包 SHA-256：`922CA749A928D9E034023E9006FD73A044D859DF45676D941C98C9042AC292CE`
-- 当前本机二进制 SHA-256：`9B8CC2C9DDD9AAF755AF3B906AEAE3035F39C3207B1107BB653C09E053E66F3D`
-- 上游许可证：AGPL-3.0；本项目根目录的 AGPL-3.0 仅适用于项目自有代码，不能自动改变此组件的许可证。
+本目录的 `bin/nte-core.exe` 与原生组件整包中的 Core 是同一交付文件。
+程序哈希、文件大小、配套 DLL、能力和来源摘要以
+[原生组件清单](../native-capture/component-bundle.json) 为唯一事实源。
 
-`bin/nte-core.exe` 来自上游 GitHub Release
-`v0.3.9-build-119-e87d7a4/nte-core-windows-x64.zip`，会随本仓库提交并用于
-CI 构建。对应源码获取地址、许可证和第三方声明必须与二进制一同保留；
-更新二进制时必须同步更新本文件中的发布标签、提交和 SHA-256。
+Core 保留抓包和原生入口，负责协议校验、业务数据转换与原始证据保存。
+公共事件中的未知 payload 原样保留，不在 Core 中解释 Buff 公式；普通事件不能成为 hit 状态基线。
+查询基础值和聚合属性读数不自动证明逐击应用，完整传输不等于完整游戏事件覆盖。
 
-本目录的协议文件和许可证清单为集成记录，不替代上游完整源码或上游许可证。
+构建、专项验证与实际游戏验收边界见 [Core 来源说明](../native-capture/core/SOURCE.md)。
+许可证与来源见 [SOURCE.md](SOURCE.md)。组件晋升和本机部署不代表公开发布或真实游戏验收；不改写历史战报。

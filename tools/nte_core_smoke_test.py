@@ -26,7 +26,7 @@ DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "logs" / "nte_core"
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.services.inventory_snapshot_stabilizer import InventorySnapshotStabilizer
+from src.services.inventory.sync.stabilizer import InventorySnapshotStabilizer
 
 
 class NteCoreClient:
@@ -203,15 +203,17 @@ def wait_for_inventory_snapshots(
 
     while time.monotonic() < deadline:
         print_new_diagnostics(client)
-        stable = stabilizer.ready()
-        if stable is not None:
-            return stable.message, stable.item_count, True
-
-        remaining = max(0.1, deadline - time.monotonic())
         try:
-            event = client.events.get(timeout=min(0.5, remaining))
+            event = client.events.get_nowait()
         except queue.Empty:
-            continue
+            stable = stabilizer.ready()
+            if stable is not None:
+                return stable.message, stable.item_count, True
+            remaining = max(0.1, deadline - time.monotonic())
+            try:
+                event = client.events.get(timeout=min(0.5, remaining))
+            except queue.Empty:
+                continue
 
         method = event.get("method", "event")
         if method == "event.capture.status":

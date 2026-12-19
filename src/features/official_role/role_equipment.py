@@ -3,35 +3,31 @@
 
 from __future__ import annotations
 
+from src.ui.common.text_catalog import plain_label, plain_tooltip, resolve_text_catalog
 from PySide6.QtCore import Qt
+from shiboken6 import isValid
 from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
 from src.app.theme import themed_style
-from src.domain.allocation_rating import allocation_grade
-from src.features.inventory.warehouse import warehouse_item_view
-from src.features.inventory.warehouse_result_card import WarehouseResultCard
-from src.services.official_role_equipment_scoring_service import (
-    score_official_role_equipment,
-)
-from src.services.official_role_page_service import (
-    calculate_official_role_equipment_gain,
-    calculate_official_role_item_gain,
-)
-from src.services.official_equipment_bonus_service import calculate_official_equipment_stats
-from src.ui.controllers.official_role_replacement_controller import (
-    show_official_role_replacement,
-)
-from src.ui.widgets import (
-    NoWheelComboBox,
-)
+from src.domain.equipment.scoring.allocation_rating import allocation_grade
+from src.features.inventory.warehouse.display.cards import warehouse_item_view
+from src.features.inventory.warehouse.display.result_card import WarehouseResultCard
+from src.services.official_role.equipment.marginal_scoring import calculate_official_role_hidden_equipment_score
+from src.services.official_role.panel.attributes import calculate_official_role_equipment_gain
+from src.services.official_role.equipment.replacement import calculate_official_role_item_gain
+from src.services.official_role.native_damage import role_damage_calculator
+from src.domain.equipment.properties.official_stats import calculate_official_equipment_stats
+from src.features.official_role.replacement_controller import show_official_role_replacement
+from src.ui.common.widgets import NoWheelComboBox
 from .role_calculation import (
     _attribute_name,
     _calculation_detail,
@@ -71,14 +67,14 @@ def _equipment_item_card(
     direct_damage_score: float | None = None,
     replacement_callback=None,
 ) -> QWidget:
-    view = warehouse_item_view(item)
+    view = warehouse_item_view(item, text_catalog=getattr(window, 'text_catalog', None))
     icon_path = detail.get("item_icon_paths", {}).get(
         str(item.get("item_id") or "")
     )
     if icon_path:
         view["item_icon_path"] = icon_path
     resolved_score = (
-        _equipment_weight_score(window, detail, item, core=core)
+        _equipment_weight_score(detail, item)
         if score is None
         else float(score)
     )
@@ -93,7 +89,7 @@ def _equipment_item_card(
             ),
             0,
         )
-    return WarehouseResultCard(
+    card = WarehouseResultCard(
         view,
         score=resolved_score,
         grade=allocation_grade(resolved_score, area),
@@ -101,21 +97,23 @@ def _equipment_item_card(
         split_metrics=True,
         replacement_callback=replacement_callback,
         parent=window if isinstance(window, QWidget) else None,
+        text_catalog=getattr(window, 'text_catalog', None),
     )
+    card.setToolTip(plain_tooltip(resolve_text_catalog(getattr(window, 'text_catalog', None)).render('ui.official_role.equipment_item_card.card') + card.toolTip()))
+    return card
 
 
 def _equipment_weight_score(
-    window,
     detail: dict,
     item: dict,
-    *,
-    core: bool,
 ) -> float:
-    return score_official_role_equipment(
-        getattr(window, "scoring_engine", None),
-        detail=detail,
-        item=item,
-        shape_areas=getattr(window, "_shape_areas", {}),
+    # detail 是本轮草稿投影，权重与边际表一致；不依赖计算页延迟加载的引擎。
+    # 此分数只用于展示，不写回基础权重或方案的冻结 assignment_scores。
+    return calculate_official_role_hidden_equipment_score(
+        detail,
+        item,
+        property_weights=detail.get("property_weights") or {},
+        main_property_weights=detail.get("main_property_weights") or {},
     )
 
 
@@ -125,6 +123,7 @@ def _show_replacement_optimizer(
     target: dict,
     *,
     context_key: str = "saved",
+    status_label: QLabel | None = None,
 ) -> None:
     """Open the shared replacement controller from the role page."""
 
@@ -148,10 +147,43 @@ def _show_replacement_optimizer(
             restore_scroll_value=restore_scroll_value,
         )
 
-    options = {"on_saved": refresh_after_save}
+    options = {"on_saved": refresh_after_save,
+               "static_database_path": detail["static_database_path"],
+               "static_schema_version": detail["static_schema_version"],
+               "static_release": detail["static_release"]}
     if context_key != "saved":
         options["context_key"] = context_key
-    show_official_role_replacement(window, detail, target, **options)
+    if detail.get("replacement_candidates_loaded", True):
+        show_official_role_replacement(window, detail, target, **options)
+        return
+    from .role_shell import _role_controller
+    from .dependencies import OfficialRoleDependencies
+    controller = _role_controller(window)
+    if status_label is not None:
+        status_label.setText(resolve_text_catalog(getattr(window, 'text_catalog', None)).render('ui.official_role.show_replacement_optimizer.status_label'))
+        status_label.show()
+
+        def clear_status() -> None:
+            if isValid(status_label):
+                status_label.hide()
+
+        controller.when_reads_idle(clear_status)
+
+    def prepared(result) -> None:
+        enriched, candidates = result
+        if controller.dependencies != OfficialRoleDependencies.from_app_context(window.app_context):
+            return
+        if (getattr(window, "_current_official_role_id", None) != int(detail["character"]["character_id"])
+                or not window._official_role_page.isVisible()):
+            return
+        options.update(static_database_path=enriched["static_database_path"],
+                       static_schema_version=enriched["static_schema_version"], static_release=enriched["static_release"])
+        show_official_role_replacement(window, enriched, target, prepared_candidates=candidates, **options)
+
+    controller.request_replacement(
+        detail, context_key, target, prepared,
+        lambda error: QMessageBox.warning(window, resolve_text_catalog(getattr(window, 'text_catalog', None)).render('ui.official_role.show_replacement_optimizer.qmessagebox'), error),
+    )
 
 
 def _refresh_role_page_after_replacement(
@@ -171,7 +203,12 @@ def _refresh_role_page_after_replacement(
 
 
 def _build_equipment_cards_group(
-    window, detail: dict, context_key: str,
+    window,
+    detail: dict,
+    context_key: str,
+    *,
+    allow_replacement: bool = True,
+    replacement_handler=None,
 ) -> QGroupBox:
     context = detail["equipment_contexts"][context_key]
     theory_items: list[tuple[str, object]] = []
@@ -193,17 +230,20 @@ def _build_equipment_cards_group(
         if int(item.get("uid_slot") or 0) or int(item.get("uid_serial") or 0)
     } if context_key != "theory" else {}
 
-    group = QGroupBox(f"卡带 / 驱动详情 ({item_count}件)")
+    group = QGroupBox(resolve_text_catalog(getattr(window, 'text_catalog', None)).render('ui.official_role.build_equipment_cards_group.group', item_count=f'{item_count}'))
     group.setObjectName("officialRoleEquipmentCards")
     layout = QVBoxLayout(group)
     layout.setSpacing(8)
+    status = plain_label(group)
+    status.hide()
+    layout.addWidget(status)
     if context_key == "theory":
-        layout.addWidget(QLabel(
-            "官方推荐主属性：" + (
+        layout.addWidget(plain_label(
+            resolve_text_catalog(getattr(window, 'text_catalog', None)).render('ui.official_role.build_equipment_cards_group.caption_3') + (
                 "、".join(
                     _attribute_name(detail, property_id)
                     for property_id in context.get("core_main_property_ids") or ()
-                ) or "未提供"
+                ) or resolve_text_catalog(getattr(window, 'text_catalog', None)).render('ui.official_role.build_equipment_cards_group.caption_4')
             )
         ))
 
@@ -236,44 +276,54 @@ def _build_equipment_cards_group(
                     grade=None,
                     direct_damage_score=None,
                     parent=window if isinstance(window, QWidget) else None,
+                    text_catalog=getattr(window, 'text_catalog', None),
                 ),
                 index // 3,
                 index % 3,
                 Qt.AlignLeft | Qt.AlignTop,
             )
         if not theory_items:
-            grid.addWidget(QLabel("官方方案未提供卡带或驱动。"), 0, 0)
+            grid.addWidget(plain_label(resolve_text_catalog(getattr(window, 'text_catalog', None)).render('ui.official_role.build_equipment_cards_group.caption')), 0, 0)
     else:
         if not items:
-            grid.addWidget(QLabel("暂无卡带或驱动。"), 0, 0)
-        for index, item in enumerate(items):
-            display_item = calculation_by_uid.get(
-                (int(item.get("uid_slot") or 0), int(item.get("uid_serial") or 0)),
-                item,
-            )
-            replacement_callback = None
-            if context_key == "saved" or context_key.startswith("saved:"):
-                replacement_callback = (
-                    lambda target=dict(item), key=context_key: _show_replacement_optimizer(
-                        window, detail, target, context_key=key,
-                    )
+            grid.addWidget(plain_label(resolve_text_catalog(getattr(window, 'text_catalog', None)).render('ui.official_role.build_equipment_cards_group.caption_2')), 0, 0)
+        with role_damage_calculator(detail) as calculator:
+            for index, item in enumerate(items):
+                display_item = calculation_by_uid.get(
+                    (int(item.get("uid_slot") or 0), int(item.get("uid_serial") or 0)),
+                    item,
                 )
-            gain = calculate_official_role_item_gain(detail, context_key, item)
-            grid.addWidget(
-                _equipment_item_card(
-                    window,
-                    detail,
-                    display_item,
-                    core=str(display_item.get("kind") or "") == "core",
-                    direct_damage_score=(
-                        float(gain["gain_percent"]) if gain else None
+                replacement_callback = None
+                if allow_replacement and callable(replacement_handler):
+                    replacement_callback = (
+                        lambda target=dict(item), key=context_key: replacement_handler(
+                            target, key
+                        )
+                    )
+                elif allow_replacement and (
+                    context_key == "saved" or context_key.startswith("saved:")
+                ):
+                    replacement_callback = (
+                        lambda target=dict(item), key=context_key: _show_replacement_optimizer(
+                            window, detail, target, context_key=key, status_label=status,
+                        )
+                    )
+                gain = calculate_official_role_item_gain(detail, context_key, item, calculator=calculator)
+                grid.addWidget(
+                    _equipment_item_card(
+                        window,
+                        detail,
+                        display_item,
+                        core=str(display_item.get("kind") or "") == "core",
+                        direct_damage_score=(
+                            float(gain["gain_percent"]) if gain else None
+                        ),
+                        replacement_callback=replacement_callback,
                     ),
-                    replacement_callback=replacement_callback,
-                ),
-                index // 3,
-                index % 3,
-                Qt.AlignLeft | Qt.AlignTop,
-            )
+                    index // 3,
+                    index % 3,
+                    Qt.AlignLeft | Qt.AlignTop,
+                )
     grid.setColumnStretch(3, 1)
     layout.addLayout(grid)
     return group
@@ -314,22 +364,37 @@ def _aggregate_equipment_stats(detail: dict, context_key: str) -> list[tuple[str
     return rows
 
 
-def _build_drive_summary_group(window, detail: dict, editor: dict) -> QGroupBox:
-    group = QGroupBox("空幕加成")
+def _build_drive_summary_group(
+    window,
+    detail: dict,
+    editor: dict,
+    *,
+    allow_replacement: bool = True,
+    show_context_selector: bool = True,
+    replacement_handler=None,
+) -> QGroupBox:
+    group = QGroupBox(resolve_text_catalog(getattr(window, 'text_catalog', None)).render('ui.official_role.build_drive_summary_group.group'))
     group.setObjectName("officialRoleDriveGroup")
     layout = QVBoxLayout(group)
     layout.setSpacing(8)
     top = QHBoxLayout()
-    count_label = QLabel()
+    # Attach the row before any child is made visible.  Calling setVisible(True)
+    # on the previous parentless context combo created a real top-level native
+    # window for one event-loop turn whenever a role tab was built.
+    layout.addLayout(top)
+    count_label = plain_label()
     top.addWidget(count_label)
     top.addStretch()
-    context_combo = NoWheelComboBox()
+    context_combo = NoWheelComboBox(group)
+    context_combo.setObjectName("officialRoleEquipmentContextSelector")
     for key, context in detail["equipment_contexts"].items():
-        if key == "current" or key == "saved" or key.startswith("saved:"):
+        if key != "theory":
             context_combo.addItem(context["title"], key)
     wanted_context = str(editor.get("equipment_context_key") or "current")
     context_index = context_combo.findData(wanted_context)
     context_combo.setCurrentIndex(context_index if context_index >= 0 else 0)
+    if context_combo.currentData() is not None:
+        editor["equipment_context_key"] = str(context_combo.currentData())
     # Eleven Chinese characters plus combo padding keeps it compact.
     context_combo.setFixedWidth(
         context_combo.fontMetrics().horizontalAdvance("已保存配装方案选择器")
@@ -337,10 +402,10 @@ def _build_drive_summary_group(window, detail: dict, editor: dict) -> QGroupBox:
         + 24
     )
     top.addWidget(context_combo)
-    margin_label = QLabel("直伤收益: --")
+    context_combo.setVisible(show_context_selector)
+    margin_label = plain_label(resolve_text_catalog(getattr(window, 'text_catalog', None)).render('ui.official_role.build_drive_summary_group.margin_label'))
     margin_label.setStyleSheet("color:#ffaa00;font-weight:bold;font-size:13px;")
     top.addWidget(margin_label)
-    layout.addLayout(top)
     summary_host = QWidget()
     summary_layout = QVBoxLayout(summary_host)
     summary_layout.setContentsMargins(0, 0, 0, 0)
@@ -352,37 +417,53 @@ def _build_drive_summary_group(window, detail: dict, editor: dict) -> QGroupBox:
         calculation_detail = _calculation_detail(detail, editor)
         modules = _equipment_items(detail, context_key, core=False) if context_key != "theory" else list((detail.get("equipment_plan") or {}).get("module_item_ids") or ())
         cores = _equipment_items(detail, context_key, core=True) if context_key != "theory" else ([1] if detail["equipment_contexts"]["theory"].get("core_item_id") else [])
-        count_label.setText(f"已装配驱动: {len(modules)}    空幕: {'已装配' if cores else '未装配'}")
+        count_label.setText(resolve_text_catalog(getattr(window, 'text_catalog', None)).render('ui.official_role.refresh_summary.count_label', value=f'{len(modules)}', value_2=f"{('已装配' if cores else '未装配')}"))
         gain = calculate_official_role_equipment_gain(calculation_detail, context_key)
         if gain:
-            margin_label.setText(f"直伤收益: {gain['gain_percent']:+.2f}%")
+            margin_label.setText(resolve_text_catalog(getattr(window, 'text_catalog', None)).render('ui.official_role.refresh_summary.margin_label', value=f"{gain['gain_percent']:+.2f}"))
         else:
-            margin_label.setText("直伤收益: --")
+            margin_label.setText(resolve_text_catalog(getattr(window, 'text_catalog', None)).render('ui.official_role.build_drive_summary_group.margin_label'))
         rows = _aggregate_equipment_stats(calculation_detail, context_key)
         if not rows:
-            summary_layout.addWidget(QLabel("（暂无驱动/空幕，请先同步背包或保存配装方案）"))
+            summary_layout.addWidget(plain_label(resolve_text_catalog(getattr(window, 'text_catalog', None)).render('ui.official_role.refresh_summary.caption')))
         else:
-            info_group = QGroupBox("汇总属性（实时计算）")
+            info_group = QGroupBox(resolve_text_catalog(getattr(window, 'text_catalog', None)).render('ui.official_role.refresh_summary.info_group'))
             info_group.setStyleSheet(themed_style("QGroupBox{border:1px solid #30363d;border-radius:5px;padding:8px}"))
             info_layout = QVBoxLayout(info_group)
             for name, value in rows:
                 row = QHBoxLayout()
-                row.addWidget(QLabel(name))
+                row.addWidget(plain_label(name))
                 row.addStretch()
-                label = QLabel(value)
+                label = plain_label(value)
                 label.setStyleSheet("color:#58a6ff;font-weight:700;")
                 row.addWidget(label)
                 info_layout.addLayout(row)
             summary_layout.addWidget(info_group)
         summary_layout.addWidget(
-            _build_equipment_cards_group(window, calculation_detail, context_key)
+            _build_equipment_cards_group(
+                window,
+                calculation_detail,
+                context_key,
+                allow_replacement=allow_replacement,
+                replacement_handler=(
+                    replace_in_context if callable(replacement_handler) else None
+                ),
+            )
         )
 
     def change_context() -> None:
         editor["equipment_context_key"] = str(context_combo.currentData())
         _refresh_role_calculations(editor)
 
+    def replace_in_context(target: dict, context_key: str) -> bool:
+        if not callable(replacement_handler):
+            return False
+        accepted = bool(replacement_handler(target, context_key))
+        if accepted:
+            _refresh_role_calculations(editor)
+        return accepted
+
     context_combo.currentIndexChanged.connect(change_context)
-    _register_calculation_refresh(editor, refresh_summary)
+    refresh_summary = _register_calculation_refresh(editor, refresh_summary)
     refresh_summary()
     return group

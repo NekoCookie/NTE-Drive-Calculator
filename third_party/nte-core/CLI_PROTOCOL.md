@@ -32,6 +32,12 @@ successful `devices --json` each write exactly one JSON line to stdout.
 `--data-dir` is the root used for Core PCAP files. It defaults to `logs`; an
 explicit directory is used directly and is created when raw capture starts.
 
+Private native capture builds also provide `serve-native --stdio --game-pid <pid> [--data-dir <path>]`.
+This mode writes compact DLL evidence instead of PCAP when `capture.start.raw_capture` is enabled
+(the default); explicit `disabled` creates no raw journal. The account directory and final journal
+path/write integrity are retained through the standard battle record extension. Native capability,
+path and completeness rules are defined in [the native protocol](NATIVE_CAPTURE_PROTOCOL.md).
+
 ### One-shot examples
 
 ```powershell
@@ -156,6 +162,8 @@ identifies the local `nte-mods-plugin` bridge included in this Core build.
 | `capture.start` | capture options | Yes | process-local `operation_id` |
 | `capture.stop` | `{}` or omitted | Yes | stopped `operation_id` |
 | `inventory.get_latest` | `{}` or omitted | Yes | latest complete inventory snapshot |
+| `inventory.get_observed_items` | `{}` or omitted | Yes | packet-observed item quantities, not a complete inventory |
+| `buff.get_snapshot` | `{}`, null or omitted | Yes | private, idle-only observed party effects; see [Buff observer](BUFF_OBSERVER.md) |
 | `equipment.equip_module` | character, equipment, row, column | Yes | plugin dispatch status |
 | `equipment.equip_core` | character, equipment | Yes | plugin dispatch status |
 | `equipment.unequip_module` | character, equipment | Yes | plugin dispatch status |
@@ -263,6 +271,22 @@ Returns the latest complete inventory snapshot without starting capture or
 writing a business inventory file. Before the first complete snapshot it returns
 `INVENTORY_NOT_READY`.
 
+### `inventory.get_observed_items`
+
+Advertised by `inventory_observed_items_v1` in `core.hello`. Returns the
+current packet-capture session's observed item quantities, or
+`INVENTORY_ITEMS_NOT_READY` before the first observation. Changes emit
+`event.inventory.items_observed` with a global `sequence`. The result contains
+`source="packet"`, `complete=false`, `generation`, `observed_at_unix_ms`,
+`item_count`, and `items` with `uid` (`slot`, `serial`), `item_id`, and `amount`.
+Missing IDs are unknown, not zero. A new capture clears old observations;
+this result is never a formal complete inventory or native all-items archive.
+
+Inventory fragment expiry follows only the supported Bunch packet mode. Other
+packet modes do not seed or advance its sequence clock; independently recognized
+raw character and item records retain their existing handling. Supported packets
+without inventory fragments still advance expiry.
+
 Inventory results and `event.inventory.snapshot` contain `generation`,
 `observed_at_unix_ms`, `complete`, `character_count`, `characters`, `item_count`,
 and `items`. Event notifications also contain the global event `sequence`.
@@ -368,6 +392,7 @@ requests beyond the active call and one queued call return
 
 - `event.capture.status`: reliable capture lifecycle state.
 - `event.inventory.snapshot`: reliable complete enriched inventory snapshot.
+- `event.inventory.items_observed`: incomplete current-session packet item quantities.
 - `event.core.warning`: English capture-degradation notice.
 - `event.core.error`: English capture-failure notice.
 
@@ -389,8 +414,10 @@ content are never sent to stdout.
 
 `subtract_time_stop` is required and selects the same timing calculation used by
 the GUI. The result is null before any combat or abyss data exists. Otherwise it
-contains total duration, damage, DPS, damage taken, hit count, character rows,
-skill rows, both abyss halves, and the redacted parse-quality counters. Stable
+contains total duration, damage, maximum-HP reduction, DPS, damage taken, hit
+count, character rows, skill rows, both abyss halves, and the redacted
+parse-quality counters. `max_hp_reduction` is the authoritative aggregate of
+maximum-HP reduction and remains separate from `total_damage`. Stable
 `dps_time_mode` values are `subtract_time_stop` and `wall_clock`; quality source
 values are `live`, `pcapng_replay`, `json_replay`, and `unknown`. Each skill row's
 `name` prefers a stable ability or GameplayEffect grouping key over a localized
@@ -427,13 +454,30 @@ Core shuts down; `battle.reset` ends its availability and the next battle gets
 a new ID. Passing a no-longer-available or unknown ID returns
 `BATTLE_RECORD_NOT_FOUND` instead of silently switching to the current battle.
 
-The response contract is version 1. It includes the shared `generation`,
+The response contract is version 5. Version 5 adds nullable
+`pause_type_mask` to each `time_stop_intervals` item; version 4 added aggregate
+summary and per-hit `max_hp_reduction`, and version 3 added authoritative
+per-hit `overkill_damage`.
+The response includes the shared `generation`,
 capture operation ID, state/source, battle bounds, clipped time-stop intervals,
 abyss markers, aggregate summary, quality counters, and axis completeness.
+Known masks use `EPausedGameType` bits: types 2, 3, and 4 are `0x1c` and type 6
+(`PG_LinkoEffect`) is `0x40`. A nonzero-to-different-nonzero transition closes
+the old segment and opens the new segment at the same timestamp, so consumers
+can anchor ordinary Q pauses with `pause_type_mask & 0x1c != 0` without treating
+the beginning of a Linko-only segment as a Q start. Adjacent or overlapping
+segments still form one global time union for DPS subtraction. A null mask
+means an old compacted interval no longer has lossless type attribution; it
+must not be treated as zero or assigned to a pause type.
 `generation`, `axis_first_sequence`, and `axis_total_hits` are decimal strings
 so JavaScript clients do not lose 64-bit integer precision. The generation
 advances only when an exposed battle read model changes or the record is
 finalized.
+
+While capture is live, battle read methods process a bounded batch of queued
+engine events before responding; remaining events stay ordered for the core
+loop or a later read. After capture stops, the stop path still joins producers
+and drains every already-produced event before the record becomes finalized.
 
 ### `battle.get_axis`
 
@@ -452,9 +496,35 @@ string returned by `next_cursor`. Sequence/cursor/total values are strings;
 the page also carries the same battle `generation`. Each row contains the
 bounded, redacted combat facts already held by Core, including its record ID,
 source, attribution status/reason, direction, damage/follow-up, target
-projection, skill identifiers, and abyss half; it never contains packet bytes,
-endpoints, or PCAP data. `team_snapshot_id` is explicitly null until a stable
-team snapshot is available instead of being inferred from current UI state.
+projection, skill identifiers, and abyss half. `overkill_damage` is the portion
+of primary `damage` beyond a valid `target_hp_before`; it excludes follow-up
+damage and is zero when Core has no valid target HP snapshot. Rows never contain
+packet bytes, endpoints, or PCAP data. `max_hp_reduction` is the additional
+maximum-HP loss attributed to that hit and remains separate from `total_damage`.
+`team_snapshot_id` is explicitly null
+until a stable team snapshot is available instead of being inferred from current
+UI state.
+
+For authoritative weave follow-up damage, a validated character declaration in
+the same settlement container restricts the preceding-hit candidates to that
+character. Core then uses its existing damage, HP-continuity and unique recent
+hit matching rules and adds the follow-up to the matched row. If no source hit
+matches, independent primary and additional amounts still retain the validated
+container character declaration. A catalogued character yields character_known=true
+and character_source=packet; absent, invalid or uncatalogued declarations stay
+unknown. A known character does not imply a known skill: unbound GE, GA, skill and
+element fields remain unknown, without borrowing another character's or a nearby hit's skill.
+Equal hits in one frame remain separate when their decoded locations or targets
+differ. Packet and reassembled observations of the same settlement supplement
+the source declaration without counting the damage twice.
+
+A structurally complete server primary amount is retained even without a preceding
+skill hit, using the container character policy above; ordinary display type 0 is
+no longer diagnostic-only. An unresolved client target candidate keeps the diagnostic
+representation to avoid counting the same occurrence twice, without guessing its
+owner from damage or HP. Terminal residual reconciliation follows all observed
+primary and additional components. Amounts retained as hits are not also added to
+the unattributed-damage diagnostic or observed again as new client calibration sources.
 
 Core retains a bounded hit window. Once earlier rows have been trimmed,
 `complete` becomes false and `first_available_cursor` identifies the first
@@ -480,8 +550,9 @@ beyond `total_hits + 1` returns `BATTLE_AXIS_CURSOR_INVALID`.
 `scope` is `all`, `upper`, or `lower`. `bucket_seconds` is required, finite,
 and from 0.2 through 10 seconds. The response reuses Core's authoritative
 timeline projection and includes characters, buckets, per-character DPS rows,
-markers, time-stop intervals, and simplified segments. It carries contract
-version 1, the shared battle generation, and `complete:false` if the underlying
+markers, time-stop intervals, and simplified segments. Timeline interval items
+use the same nullable `pause_type_mask` semantics as battle records. It carries
+contract version 5, the shared battle generation, and `complete:false` if the underlying
 axis was trimmed.
 
 Core checks the response budget before allocating the timeline and caps it at

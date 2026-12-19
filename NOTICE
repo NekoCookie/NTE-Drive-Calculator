@@ -6,14 +6,33 @@ This product includes components with separate license terms:
 - nte-core, supplied by the kongbaiz/nte-dps-toolkit collaboration project,
   is distributed under AGPL-3.0. Its binary, license, source location and
   third-party notices are in third_party/nte-core/.
-- The nte-mods-plugin dwmapi.dll and its restricted NTE Script workspace are
-  supplied by the same collaboration project under AGPL-3.0. Their binary,
-  license, source location and release record are in third_party/mods-plugin/.
+- config/gameplay_effect_semantics.json is adapted from the same AGPL-3.0
+  collaboration project's localized GameplayEffect semantic table.
+- The native capture runtime and D3D entry are distributed with their license,
+  source attribution and dependency notices in third_party/native-capture/.
+- The optional nte-mod-loader.exe is supplied by the same project under
+  AGPL-3.0 and includes MinHook (BSD-2-Clause) and Simple Manual Map Injector
+  (MIT). Its binary, source record and dependency notices are in
+  third_party/mod-loader/.
 - ViGEmBus is distributed under BSD-3-Clause. Its license and attribution are
   in third_party/vigembus/.
 - Npcap is not bundled. The application only links users to its official
   installer; any future bundled redistribution requires a separate Npcap OEM
   redistribution authorization.
+- Loadout and practice-share templates are adapted from NTEUID, by Wuyi
+  (https://github.com/hxwd94666/NTEUID). Upstream code uses GPL-3.0;
+  the accompanying artwork has separate terms requiring the author's written
+  permission for copying, modification, embedding and redistribution.
+  Extraction/provenance records are not proof of permission. Maintainers must
+  confirm permission before public distribution. The upstream license is
+  retained in assets/loadout_share/UPSTREAM_LICENSE.
+- Share rank artwork comes from Rainnight's NTE-score-yuye project
+  (https://github.com/lingweiliang2510579032/NTE-score-yuye). Source revisions,
+  hashes and image processing are recorded in assets/loadout_share/manifest.json.
+- Share images use Xiaomi's complete, unmodified MiSans Bold font. Copyright
+  belongs to Xiaomi Inc.; its license is retained in
+  assets/loadout_share/fonts/MiSans-license.pdf. Font provenance is recorded
+  in the same asset manifest.
 
 Neverness To Everness / 异环 names, characters, artwork, logos and other game
 materials are property of their respective rights holders. NTE Drive Calc is

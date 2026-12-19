@@ -3,23 +3,23 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from src.ui.common.text_catalog import plain_label, plain_tooltip, resolve_text_catalog
+from src.features.toolbox.rewind.role_selection import preference_custom_percent as _preference_custom_percent
+from src.domain.rewind.rewind_loadout import read_slot_preferences
+
 from typing import Callable
 
 from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QAbstractSpinBox,
     QDialog,
-    QDialogButtonBox,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
-    QLabel,
-    QLineEdit,
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QStackedWidget,
     QTabWidget,
     QToolButton,
     QVBoxLayout,
@@ -27,52 +27,65 @@ from PySide6.QtWidgets import (
 )
 
 from src.app.theme import themed_style
+from src.app.window_geometry import fit_dialog_to_available_screen
+from src.ui.common.notice import notice_panel
 from src.app.workers import WorkerThread
-from src.integrations.bundled_resources import bundled_game_ui_asset_root
-from src.services.game_ui_asset_catalog import GameUiAssetCatalog
-from src.services.rewind_shape_recommendation_service import (
+from src.features.toolbox.cultivation.entry import (
+    build_cultivation_calculator_entry,
+)
+from src.services.rewind.recommendation import (
     RewindShapeAnalysis,
     RewindShapeRecommendationService,
     RewindTargetRole,
 )
-from src.features.toolbox.rewind_execution_dialog import RewindExecutionOptions
-from src.features.toolbox.rewind_execution_ui import RewindExecutionUiMixin
-from src.features.toolbox.rewind_slot_ui import RewindSlotUiMixin
-
-
-@dataclass(frozen=True, slots=True)
-class ToolboxDependencies:
-    """Narrow account-bound dependencies assembled by ``src.ui.app``."""
-
-    rewind_service_factory: Callable[[], RewindShapeRecommendationService]
-
-    def rewind_service(self) -> RewindShapeRecommendationService:
-        return self.rewind_service_factory()
-
-
-@dataclass(frozen=True, slots=True)
-class _RewindUiCatalog:
-    roles: tuple[RewindTargetRole, ...]
-    owned_shape_counts: tuple[tuple[str, int], ...]
+from src.features.toolbox.rewind.execution_dialog import RewindExecutionOptions
+from src.domain.rewind.strategy_preferences import parse_ten_limits
+from src.features.toolbox.rewind.execution_ui import RewindExecutionUiMixin
+from src.features.toolbox.rewind.selection_ui import RewindSelectionUiMixin
+from src.features.toolbox.rewind.dual_ui import RewindDualTargetUiMixin
+from src.features.toolbox.rewind.dual_results import RewindDualResultsMixin
+from src.features.toolbox.rewind.slot_ui import RewindSlotUiMixin
+from src.features.toolbox.rewind.percent_input import RewindPercentInput
+from src.features.toolbox.rewind.profile_ui import RewindProfileUiMixin
+from src.features.toolbox.static_catalog_entry import build_static_catalog_entry
+from src.features.toolbox.toolbox_navigation import (
+    CultivationToolboxNavigation,
+    ToolboxDependencies,
+)
 
 
 class ToolboxPage:
     """Builds a tile-based toolbox without introducing another primary domain."""
 
-    def __init__(self, *, dependencies: ToolboxDependencies, dialog_parent: QWidget) -> None:
+    def __init__(self, *, dependencies: ToolboxDependencies, dialog_parent: QWidget, text_catalog=None) -> None:
+        self.text_catalog = resolve_text_catalog(text_catalog)
         self._dependencies = dependencies
         self._dialog_parent = dialog_parent
+        self.text_catalog = text_catalog
         self._page: QWidget | None = None
+        self._stack: QStackedWidget | None = None
+        self._home: QWidget | None = None
+        self._cultivation_navigation: CultivationToolboxNavigation | None = None
+        self._rewind_dialog: _RewindRecommendationDialog | None = None
 
     def build(self) -> QWidget:
+        _ui_text = resolve_text_catalog(getattr(self, 'text_catalog', None)).render
         if self._page is not None:
             return self._page
         page = QWidget()
-        layout = QVBoxLayout(page)
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        self._stack = QStackedWidget(page)
+        self._stack.setObjectName("toolboxPageStack")
+        page_layout.addWidget(self._stack)
+
+        home = QWidget(self._stack)
+        home.setObjectName("toolboxHomePage")
+        layout = QVBoxLayout(home)
         layout.setContentsMargins(30, 28, 30, 28)
         layout.setSpacing(12)
 
-        tool_row = QFrame(page)
+        tool_row = QFrame(home)
         tool_row.setObjectName("toolboxRewindRecommendationRow")
         tool_row.setMinimumHeight(94)
         tool_row.setStyleSheet(themed_style(
@@ -85,17 +98,17 @@ class ToolboxPage:
 
         copy = QVBoxLayout()
         copy.setSpacing(4)
-        title = QLabel("倒带推荐", tool_row)
+        title = plain_label(_ui_text('rewind.page.build.title'), tool_row)
         title.setObjectName("toolboxRewindRecommendationTitle")
         title.setStyleSheet(themed_style("font-size:16px;font-weight:800;color:#58a6ff"))
         copy.addWidget(title)
-        description = QLabel("根据培养角色、目标评分与当前库存，生成 8 个驱动形状的自定义抽取方案。", tool_row)
+        description = plain_label(_ui_text('rewind.page.build.description'), tool_row)
         description.setWordWrap(True)
         description.setStyleSheet(themed_style("color:#8b949e;font-size:12px"))
         copy.addWidget(description)
         row_layout.addLayout(copy, 1)
 
-        use_button = QPushButton("使用", tool_row)
+        use_button = QPushButton(_ui_text('rewind.page.build.use_button'), tool_row)
         use_button.setObjectName("toolboxRewindRecommendation")
         use_button.setCursor(Qt.PointingHandCursor)
         use_button.setMinimumSize(76, 38)
@@ -109,180 +122,127 @@ class ToolboxPage:
         row_layout.addWidget(use_button, 0, Qt.AlignVCenter)
 
         layout.addWidget(tool_row)
+        layout.addWidget(build_cultivation_calculator_entry(
+            home,
+            open_calculator=self._open_cultivation_calculator,
+            text_catalog=getattr(self, 'text_catalog', None),
+        ))
+        layout.addWidget(build_static_catalog_entry(
+            home,
+            navigate=self._dependencies.navigate_static_catalog,
+            text_catalog=getattr(self, 'text_catalog', None),
+        ))
         layout.addStretch()
+        self._home = home
+        self._stack.addWidget(home)
+        self._cultivation_navigation = CultivationToolboxNavigation(
+            stack=self._stack,
+            home=home,
+            dependencies=self._dependencies,
+            dialog_parent=self._dialog_parent,
+            text_catalog=getattr(self, 'text_catalog', None),
+        )
         self._page = page
         return page
-
     def refresh(self) -> None:
-        """The page stores no account data; analysis is rebuilt on every open."""
+        """Discard an account-bound draft only when its frozen identity changed."""
+
+        if self._cultivation_navigation is not None:
+            self._cultivation_navigation.refresh()
+
+    def shutdown(self) -> None:
+        """撤销工具草稿与输入；原 Qt 父树保留倒带通道到物理终态。"""
+        if self._rewind_dialog is not None:
+            self._rewind_dialog.shutdown()
+        if self._cultivation_navigation is not None:
+            self._cultivation_navigation.discard()
+
+    def is_rewind_running(self) -> bool:
+        """取消不是结束：账号入口等待已接收的输入通道物理退场。"""
+        return self._rewind_dialog is not None and self._rewind_dialog.is_rewind_running()
+
+    def _open_cultivation_calculator(self) -> None:
+        if self._cultivation_navigation is not None:
+            self._cultivation_navigation.open()
 
     def _show_rewind_recommendation(self) -> None:
+        _ui_text = resolve_text_catalog(getattr(self, 'text_catalog', None)).render
+        if self._rewind_dialog is not None:
+            return
         try:
             service = self._dependencies.rewind_service()
         except Exception as exc:
-            QMessageBox.warning(self._dialog_parent, "倒带推荐", f"读取倒带分析数据失败：{exc}")
+            QMessageBox.warning(self._dialog_parent, _ui_text('rewind.page.show_rewind_recommendation.qmessagebox'), plain_tooltip(_ui_text('rewind.page.show_rewind_recommendation.qmessagebox.state', exc=f'{exc}')))
             return
-        dialog = _RewindRecommendationDialog(service, self._dialog_parent)
+        dialog = _RewindRecommendationDialog(service, self._dialog_parent, rewind_target_factory=self._dependencies.rewind_target_factory, text_catalog=self.text_catalog, operation_guard=self._dependencies.operation_guard, operation_generation=self._dependencies.operation_generation, operation_entry=self._dependencies.operation_entry, operation_unavailable=self._dependencies.operation_unavailable)
+        self._rewind_dialog = dialog
+        # 为游戏让出前台的 hide 会退出 exec，但不是关闭或物理结束。
+        dialog.finished.connect(lambda _code: self._release_rewind_dialog(dialog))
         dialog.exec()
 
-
-class _RoleSelectionDialog(QDialog):
-    """Avatar-card picker shared by target-role and main-role selections."""
-
-    def __init__(
-        self,
-        parent: QWidget,
-        *,
-        title: str,
-        description: str,
-        roles: tuple[RewindTargetRole, ...],
-        selected_character_ids: set[int],
-    ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle(title)
-        self.resize(720, 620)
-        self._cards: list[tuple[QToolButton, int, str]] = []
-        selected = {int(value) for value in selected_character_ids}
-        catalog = GameUiAssetCatalog(bundled_game_ui_asset_root())
-
-        root = QVBoxLayout(self)
-        root.setSpacing(10)
-        note = QLabel(description)
-        note.setWordWrap(True)
-        note.setStyleSheet(themed_style("color:#8b949e"))
-        root.addWidget(note)
-
-        self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("搜索角色（支持拼音）")
-        self.search_edit.textChanged.connect(self._apply_filter)
-        root.addWidget(self.search_edit)
-
-        toolbar = QHBoxLayout()
-        select_all = QPushButton("全选")
-        clear_all = QPushButton("清空")
-        select_all.clicked.connect(lambda: self._set_visible_checked(True))
-        clear_all.clicked.connect(lambda: self._set_visible_checked(False))
-        toolbar.addWidget(select_all)
-        toolbar.addWidget(clear_all)
-        toolbar.addStretch()
-        self.count_label = QLabel()
-        self.count_label.setStyleSheet(themed_style("color:#58a6ff;font-weight:700"))
-        toolbar.addWidget(self.count_label)
-        root.addLayout(toolbar)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        content = QWidget()
-        self._grid = QGridLayout(content)
-        self._grid.setContentsMargins(4, 4, 4, 4)
-        self._grid.setHorizontalSpacing(8)
-        self._grid.setVerticalSpacing(8)
-        self._grid.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        for role in roles:
-            card = QToolButton(content)
-            card.setObjectName("rewindRoleSelectionCard")
-            card.setCheckable(True)
-            card.setChecked(role.character_id in selected)
-            card.setText(role.name)
-            card.setToolTip(role.name)
-            avatar_path = catalog.character_icon(role.character_id)
-            if avatar_path is not None:
-                card.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-                card.setIconSize(QSize(76, 76))
-                card.setFixedSize(116, 116)
-                card.setIcon(QIcon(str(avatar_path)))
-            else:
-                # Account-defined roles have no game portrait; show their name
-                # directly instead of reserving a misleading empty image card.
-                card.setToolButtonStyle(Qt.ToolButtonTextOnly)
-                card.setFixedSize(116, 44)
-            card.setStyleSheet(themed_style(
-                "QToolButton{background:#161b22;color:#c9d1d9;border:1px solid #30363d;"
-                "border-radius:8px;padding:6px;font-size:12px;font-weight:700;}"
-                "QToolButton:hover{border-color:#58a6ff;background:#1f6feb22;}"
-                "QToolButton:checked{border:2px solid #58a6ff;background:#1f6feb;color:#fff;}"
-            ))
-            card.toggled.connect(self._update_count)
-            self._cards.append((card, role.character_id, role.name))
-        self._reflow_cards()
-        scroll.setWidget(content)
-        root.addWidget(scroll, 1)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        root.addWidget(buttons)
-        self._update_count()
-
-    def _apply_filter(self, text: str) -> None:
-        self._reflow_cards(str(text or "").strip())
-
-    def _reflow_cards(self, keyword: str = "") -> None:
-        while self._grid.count():
-            self._grid.takeAt(0)
-        visible = [
-            row for row in self._cards
-            if not keyword or _matches_role_name(row[2], keyword)
-        ]
-        for card, _character_id, _name in self._cards:
-            card.setVisible(False)
-        for index, (card, _character_id, _name) in enumerate(visible):
-            self._grid.addWidget(card, index // 5, index % 5)
-            card.setVisible(True)
-
-    def _set_visible_checked(self, checked: bool) -> None:
-        for card, _character_id, _name in self._cards:
-            if not card.isHidden():
-                card.setChecked(checked)
-        self._update_count()
-
-    def _update_count(self, _checked: bool | None = None) -> None:
-        self.count_label.setText(f"已选 {len(self.selected_character_ids())} 名")
-
-    def selected_character_ids(self) -> tuple[int, ...]:
-        return tuple(
-            character_id
-            for card, character_id, _role_name in self._cards
-            if card.isChecked()
-        )
-
-
-class _RewindRecommendationDialog(RewindExecutionUiMixin, RewindSlotUiMixin, QDialog):
+    def _release_rewind_dialog(self, dialog) -> None:
+        if dialog.is_rewind_running():
+            return
+        if self._rewind_dialog is dialog:
+            self._rewind_dialog = None
+        dialog.deleteLater()
+class _RewindRecommendationDialog(RewindProfileUiMixin, RewindDualTargetUiMixin, RewindDualResultsMixin, RewindSelectionUiMixin, RewindExecutionUiMixin, RewindSlotUiMixin, QDialog):
     """Immediate shell for the rewind advisor; data work stays off the UI thread."""
 
-    _strategy_labels = {
-        "balanced": "全面均衡",
-        "focused": "少角冲分",
-    }
+    _strategy_ids = frozenset({"balanced", "focused", "dual_target"})
 
-    def __init__(self, service: RewindShapeRecommendationService, parent: QWidget) -> None:
+    def __init__(self, service: RewindShapeRecommendationService, parent: QWidget, *, text_catalog=None, rewind_target_factory: Callable[[], object] | None = None, operation_guard: Callable[[str], None] | None = None, operation_generation: Callable[[], object] | None = None, operation_entry: Callable[[str, str], bool] | None = None, operation_unavailable: Callable[[str, str, str], None] | None = None) -> None:
+        _ui_text = resolve_text_catalog(text_catalog).render
         super().__init__(parent)
+        self.text_catalog = resolve_text_catalog(text_catalog)
+        self._rewind_target_factory = rewind_target_factory
+        self.operation_guard = operation_guard
+        self.operation_generation = operation_generation
+        self.operation_entry = operation_entry
+        self.operation_unavailable = operation_unavailable
         self._service = service
+        self._initialize_selection_lifecycle()
         self._roles: tuple[RewindTargetRole, ...] = ()
         self._role_names: dict[int, str] = {}
         self._target_character_ids: set[int] = set()
         self._main_character_ids: set[int] = set()
         self._strategy_key = "balanced"
-        preferences = getattr(service, "load_preferences", lambda: {})()
+        preferences = service.load_preferences()
+        self._preferences = preferences
+        self._profile_revision = preferences["_revision"]
         self._target_character_ids = {int(value) for value in preferences.get("target_character_ids", ())}
         self._main_character_ids = {int(value) for value in preferences.get("main_character_ids", ())}
+        self._saved_slot_ids_by_strategy = {
+            key: read_slot_preferences(preferences, strategy=key) for key in ("balanced", "focused")
+        }
+        self._selected_slots_by_strategy = {"balanced": {}, "focused": {}}
         self._strategy_key = str(preferences.get("strategy", self._strategy_key))
         self._target_grade = str(preferences.get("target_grade", "S"))
+        self._target_threshold_mode = str(preferences.get("target_threshold_mode", "grade"))
+        self._target_custom_percent = _preference_custom_percent(
+            preferences.get("target_custom_percent"),
+        )
+        if self._target_threshold_mode not in {"grade", "custom"}:
+            self._target_threshold_mode = "grade"
         self._roles_worker: WorkerThread | None = None
         self._analysis_worker: WorkerThread | None = None
         self._analysis_token: object | None = None
         self._rewind_options = RewindExecutionOptions(
             qualities=tuple(str(value) for value in preferences.get("rewind_qualities", ("gold",))),
             drive_customization=str(preferences.get("rewind_drive_customization", "none")),
+            ten_limits=parse_ten_limits(preferences.get("rewind_ten_limits")),
         )
         self._saved_rewind_shape_ids = tuple(str(value) for value in preferences.get("saved_rewind_shape_ids", ()))
         self._saved_rewind_slots = tuple(preferences.get("saved_rewind_slots", ()))
-        self._rewind_worker: WorkerThread | None = None
+        self._initialize_dual_target()
+        self._rewind_lane = None
+        self._rewind_stop_requested = None
+        self._rewind_pending_done = None
+        self._rewind_restore_on_close = True
 
-        self.setWindowTitle("倒带推荐")
-        self.resize(900, 700)
-        self.setMinimumWidth(760)
+        self.setWindowTitle(_ui_text('rewind.page.init.self.title'))
+        self.resize(900, 832)
+        self.setMinimumWidth(320)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
@@ -293,21 +253,27 @@ class _RewindRecommendationDialog(RewindExecutionUiMixin, RewindSlotUiMixin, QDi
         self._result_tabs = QTabWidget()
         self._result_tabs.setObjectName("rewindRecommendationPlans")
         self._result_tabs.tabBar().hide()
-        layout.addWidget(self._result_tabs, 1)
+        # 结果的布局最小高度只影响滚动内容，不向顶层窗口传播；生成、展开或切模式都不缩放窗口。
+        self._results_scroll = QScrollArea(self)
+        self._results_scroll.setObjectName('rewindResultsViewport')
+        self._results_scroll.setFrameShape(QScrollArea.NoFrame)
+        self._results_scroll.setWidgetResizable(True)
+        self._results_scroll.setWidget(self._result_tabs)
+        layout.addWidget(self._results_scroll, 1)
 
         buttons = QHBoxLayout()
         buttons.addStretch()
-        self._save_plan_button = QPushButton("保存方案")
+        self._save_plan_button = QPushButton(_ui_text('rewind.page.init.save_plan_button'))
         self._save_plan_button.setObjectName("rewindSavePlan")
         self._save_plan_button.setEnabled(False)
         self._save_plan_button.clicked.connect(self._save_plan)
         buttons.addWidget(self._save_plan_button)
-        self._start_rewind_button = QPushButton("进行倒带")
+        self._start_rewind_button = QPushButton(_ui_text('rewind.page.init.start_rewind_button'))
         self._start_rewind_button.setObjectName("rewindStartRun")
         self._start_rewind_button.setEnabled(False)
         self._start_rewind_button.clicked.connect(self._configure_rewind)
         buttons.addWidget(self._start_rewind_button)
-        close_button = QPushButton("关闭")
+        close_button = QPushButton(_ui_text('rewind.page.init.close_button'))
         close_button.clicked.connect(self.accept)
         buttons.addWidget(close_button)
         layout.addLayout(buttons)
@@ -318,8 +284,12 @@ class _RewindRecommendationDialog(RewindExecutionUiMixin, RewindSlotUiMixin, QDi
             self._saved_rewind_shape_ids,
             self._saved_rewind_slots,
         )
+        # 全部控件归属和初始结果安装完成后仅限位一次，避免先定尺寸再被内容最小高度顶大。
+        self._restore_profile_draft()
+        fit_dialog_to_available_screen(self, QSize(900, 832))
 
     def _build_controls(self) -> QWidget:
+        _ui_text = resolve_text_catalog(getattr(self, 'text_catalog', None)).render
         panel = QFrame()
         panel.setObjectName("rewindRecommendationControls")
         panel.setStyleSheet(themed_style(
@@ -338,31 +308,34 @@ class _RewindRecommendationDialog(RewindExecutionUiMixin, RewindSlotUiMixin, QDi
         top = QHBoxLayout()
         top.setSpacing(10)
         top.addWidget(self._build_role_card(
-            title="培养角色",
-            description="仅在全面均衡策略中生效",
+            title=resolve_text_catalog(self.text_catalog).render('rewind.roles.target'),
+            description=resolve_text_catalog(self.text_catalog).render('rewind.roles.target_hint'),
             main=False,
         ), 1)
         top.addWidget(self._build_role_card(
-            title="冲分角色",
-            description="仅在少角冲分策略中生效",
+            title=resolve_text_catalog(self.text_catalog).render('rewind.roles.primary'),
+            description=resolve_text_catalog(self.text_catalog).render('rewind.roles.primary_hint'),
             main=True,
         ), 1)
-        root.addLayout(top)
+        self._legacy_role_panel = QWidget()
+        self._legacy_role_panel.setLayout(top)
+        root.addWidget(self._legacy_role_panel)
 
         strategy_row = QHBoxLayout()
-        strategy_title = QLabel("培养策略")
+        strategy_title = plain_label(_ui_text('rewind.page.build_controls.strategy_title'))
         strategy_title.setStyleSheet(themed_style("font-weight:700;color:#f0f6fc"))
         strategy_row.addWidget(strategy_title)
         help_button = QPushButton("?")
         help_button.setObjectName("btnHelp")
-        help_button.setToolTip("查看两种培养策略的差异")
+        help_button.setToolTip(plain_tooltip(_ui_text('rewind.strategy.help_hint')))
         help_button.clicked.connect(self._show_strategy_help)
         strategy_row.addWidget(help_button)
         strategy_row.addSpacing(6)
 
         self._strategy_group = QButtonGroup(self)
         self._strategy_buttons: dict[str, QPushButton] = {}
-        for label, value in (("全面均衡", "balanced"), ("少角冲分", "focused")):
+        for label, value in ((resolve_text_catalog(self.text_catalog).render('rewind.strategy.balanced'), "balanced"), (resolve_text_catalog(self.text_catalog).render('rewind.strategy.focused'), "focused"), (self.text_catalog.render("rewind.dual.mode"), "dual_target")):
+            # 三种模式都用完整文字按钮；说明统一由问号入口提供，不生成模式文字悬浮。
             button = QPushButton(label)
             button.setObjectName("rewindStrategy")
             button.setCheckable(True)
@@ -372,48 +345,110 @@ class _RewindRecommendationDialog(RewindExecutionUiMixin, RewindSlotUiMixin, QDi
             self._strategy_buttons[value] = button
             strategy_row.addWidget(button)
         strategy_row.addStretch(1)
-        root.addLayout(strategy_row)
         grade_row = QHBoxLayout()
-        grade_row.addWidget(QLabel("评分等级"))
+        grade_row.addWidget(plain_label(_ui_text('rewind.page.build_controls.label')))
         self._grade_buttons: dict[str, QPushButton] = {}
         self._grade_group = QButtonGroup(self)
         for grade in ("D", "C", "B", "A", "S", "SS", "SSS", "ACE"):
             button = QPushButton(grade)
             button.setObjectName("rewindStrategy")
             button.setCheckable(True)
-            button.setChecked(grade == self._target_grade)
+            button.setChecked(self._target_threshold_mode == "grade" and grade == self._target_grade)
             button.clicked.connect(lambda _checked=False, value=grade: self._set_target_grade(value))
             self._grade_group.addButton(button)
             self._grade_buttons[grade] = button
             grade_row.addWidget(button)
+        self._custom_target_button = QPushButton(_ui_text('rewind.page.build_controls.custom_target_button'))
+        self._custom_target_button.setObjectName("rewindStrategy")
+        self._custom_target_button.setCheckable(True)
+        self._custom_target_button.setChecked(self._target_threshold_mode == "custom")
+        self._custom_target_button.clicked.connect(self._set_custom_target)
+        self._grade_group.addButton(self._custom_target_button)
+        grade_row.addWidget(self._custom_target_button)
+        self._custom_percent_input = RewindPercentInput(self)
+        self._custom_percent_input.setObjectName("rewindCustomPercent")
+        self._custom_percent_input.setRange(0.0, 100.0)
+        self._custom_percent_input.setDecimals(1)
+        self._custom_percent_input.setSingleStep(0.1)
+        self._custom_percent_input.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self._custom_percent_input.setSpecialValueText("")
+        self._custom_percent_input.setSuffix("%" if self._target_custom_percent is not None else "")
+        self._custom_percent_input.setFixedWidth(60)
+        self._custom_percent_input.setValue(self._target_custom_percent or 0.0)
+        if self._target_custom_percent is None:
+            self._custom_percent_input.lineEdit().clear()
+        self._custom_percent_input.valueChanged.connect(self._set_custom_percent)
+        percent_control = QWidget()
+        percent_control.setFixedWidth(82)
+        percent_layout = QHBoxLayout(percent_control)
+        percent_layout.setContentsMargins(0, 0, 0, 0)
+        percent_layout.setSpacing(2)
+        percent_layout.addWidget(self._custom_percent_input)
+        percent_steps = QVBoxLayout()
+        percent_steps.setContentsMargins(0, 0, 0, 0)
+        percent_steps.setSpacing(2)
+        self._custom_percent_step_up = QToolButton()
+        self._custom_percent_step_up.setObjectName("rewindPercentStepUp")
+        self._custom_percent_step_up.setText("▲")
+        self._custom_percent_step_up.setToolTip(plain_tooltip(_ui_text('rewind.page.build_controls.custom_percent_step_up.hint')))
+        self._custom_percent_step_up.clicked.connect(self._custom_percent_input.stepUp)
+        self._custom_percent_step_down = QToolButton()
+        self._custom_percent_step_down.setObjectName("rewindPercentStepDown")
+        self._custom_percent_step_down.setText("▼")
+        self._custom_percent_step_down.setToolTip(plain_tooltip(_ui_text('rewind.page.build_controls.custom_percent_step_down.hint')))
+        self._custom_percent_step_down.clicked.connect(self._custom_percent_input.stepDown)
+        percent_steps.addWidget(self._custom_percent_step_up)
+        percent_steps.addWidget(self._custom_percent_step_down)
+        percent_layout.addLayout(percent_steps)
+        self._set_custom_percent_controls_enabled(self._target_threshold_mode == "custom")
+        grade_row.addWidget(percent_control)
+        grade_help_button = QPushButton("?")
+        grade_help_button.setObjectName("btnHelp")
+        grade_help_button.setToolTip(plain_tooltip(_ui_text('rewind.page.build_controls.grade_help_button.hint')))
+        grade_help_button.clicked.connect(self._show_grade_help)
+        grade_row.addWidget(grade_help_button)
         grade_row.addStretch(1)
-        self._generate_button = QPushButton("生成方案")
+        self._generate_button = QPushButton(_ui_text('rewind.page.build_controls.generate_button'))
         self._generate_button.setObjectName("btnPrimary")
         self._generate_button.clicked.connect(self._refresh_analysis)
-        grade_row.addWidget(self._generate_button)
-        root.addLayout(grade_row)
+        self._legacy_grade_panel = QWidget()
+        self._legacy_grade_panel.setLayout(grade_row)
+        self._dual_panel = self._build_dual_controls()
+        root.addWidget(self._dual_panel)
+        # 分组和目标在上、培养策略在下；切模式只切可见性，不改变顶层窗口几何。
+        root.addLayout(strategy_row)
+        action_row = QHBoxLayout()
+        action_row.addWidget(self._legacy_grade_panel, 1)
+        self._dual_notice = notice_panel(panel, _ui_text('rewind.dual.explanation'),
+                                         object_name='rewindDualNotice')
+        action_row.addWidget(self._dual_notice, 1)
+        action_row.addStretch()
+        action_row.addWidget(self._generate_button)
+        root.addLayout(action_row)
+        self._sync_strategy_panels()
 
         self._update_role_summaries()
         return panel
 
     def _build_role_card(self, *, title: str, description: str, main: bool) -> QWidget:
+        _ui_text = resolve_text_catalog(getattr(self, 'text_catalog', None)).render
         card = QFrame()
         card.setObjectName("rewindSelectionCard")
         layout = QVBoxLayout(card)
         layout.setContentsMargins(12, 10, 10, 10)
         layout.setSpacing(4)
-        title_label = QLabel(title)
+        title_label = plain_label(title)
         title_label.setStyleSheet(themed_style("font-weight:700;color:#f0f6fc"))
         layout.addWidget(title_label)
-        description_label = QLabel(description)
+        description_label = plain_label(description)
         description_label.setStyleSheet(themed_style("color:#8b949e;font-size:11px"))
         layout.addWidget(description_label)
         selection_row = QHBoxLayout()
-        summary = QLabel()
+        summary = plain_label()
         summary.setWordWrap(False)
         summary.setStyleSheet(themed_style("color:#c9d1d9"))
         selection_row.addWidget(summary, 1)
-        button = QPushButton("选择冲分角色" if main else "选择角色")
+        button = QPushButton(_ui_text('rewind.page.build_role_card.button'))
         button.setObjectName("btnAction")
         button.setEnabled(False)
         button.clicked.connect(self._choose_main_roles if main else self._choose_target_roles)
@@ -433,171 +468,68 @@ class _RewindRecommendationDialog(RewindExecutionUiMixin, RewindSlotUiMixin, QDi
             key = str(value.data())
         else:
             key = str(value)
-        if key not in self._strategy_labels:
+        if key not in self._strategy_ids:
             return
-        self._strategy_key = key
-        for button_key, button in self._strategy_buttons.items():
-            button.setChecked(button_key == key)
-        self._save_preferences()
+        if key != self._strategy_key:
+            self._switch_strategy_profile(key)
 
     def _set_target_grade(self, grade: str) -> None:
+        self._target_threshold_mode = "grade"
         self._target_grade = grade
         for value, button in self._grade_buttons.items():
             button.setChecked(value == grade)
+        self._custom_target_button.setChecked(False)
+        self._set_custom_percent_controls_enabled(False)
         self._save_preferences()
+
+    def _set_custom_target(self, _checked: bool = False) -> None:
+        self._target_threshold_mode = "custom"
+        for button in self._grade_buttons.values():
+            button.setChecked(False)
+        self._custom_target_button.setChecked(True)
+        self._set_custom_percent_controls_enabled(True)
+        self._custom_percent_input.setFocus()
+        self._save_preferences()
+
+    def _set_custom_percent(self, value: float) -> None:
+        self._target_custom_percent = float(value) if value >= 1.0 else None
+        self._custom_percent_input.setSuffix("%" if self._target_custom_percent is not None else "")
+        if self._target_custom_percent is None:
+            self._custom_percent_input.lineEdit().clear()
+        if self._target_threshold_mode == "custom":
+            self._save_preferences()
+
+    def _set_custom_percent_controls_enabled(self, enabled: bool) -> None:
+        self._custom_percent_input.setEnabled(enabled)
+        self._custom_percent_step_up.setEnabled(enabled)
+        self._custom_percent_step_down.setEnabled(enabled)
 
     def _strategy_value(self) -> str:
         return self._strategy_key
 
-    def _load_roles_async(self) -> None:
-        if self._roles_worker is not None and self._roles_worker.isRunning():
-            return
-        self._target_summary.setText("正在加载角色列表…")
-        self._main_summary.setText("正在加载角色列表…")
-        worker = WorkerThread(target=self._load_role_and_inventory_catalog, parent=self)
-        self._roles_worker = worker
-        worker.result_ready.connect(self._on_roles_loaded)
-        worker.error.connect(self._on_roles_load_error)
-        worker.finished.connect(worker.deleteLater)
-        worker.start()
-
-    def _load_role_and_inventory_catalog(self) -> _RewindUiCatalog:
-        role_loader = getattr(self._service, "list_target_roles", None)
-        count_loader = getattr(self._service, "load_owned_shape_counts", None)
-        return _RewindUiCatalog(
-            roles=role_loader() if callable(role_loader) else (),
-            owned_shape_counts=count_loader() if callable(count_loader) else (),
-        )
-
-    def _on_roles_loaded(self, result: object) -> None:
-        if isinstance(result, _RewindUiCatalog):
-            roles = result.roles
-            owned_shape_counts = result.owned_shape_counts
-        else:
-            roles = result
-            owned_shape_counts = ()
-        self._roles = tuple(roles)
-        self._role_names = {role.character_id: role.name for role in self._roles}
-        self._set_replacement_inventory_counts(dict(owned_shape_counts))
-        self._target_button.setEnabled(True)
-        self._main_button.setEnabled(True)
-        self._update_role_summaries()
-
-    def _on_roles_load_error(self, message: str) -> None:
-        self._target_summary.setText("角色列表加载失败")
-        self._main_summary.setText("角色列表加载失败")
-
-    def _choose_target_roles(self) -> None:
-        if not self._roles:
-            return
-        dialog = _RoleSelectionDialog(
-            self,
-            title="选择意向培养角色",
-            description="选择希望培养的角色。倒带会优先覆盖这些角色所需卡带的驱动形状。",
-            roles=self._roles,
-            selected_character_ids=self._target_character_ids,
-        )
-        if dialog.exec() == QDialog.Accepted:
-            self._target_character_ids = set(dialog.selected_character_ids())
-            self._save_preferences()
-            self._update_role_summaries()
-
-    def _choose_main_roles(self) -> None:
-        if not self._roles:
-            return
-        dialog = _RoleSelectionDialog(
-            self,
-            title="选择冲分角色",
-            description="可多选。少角冲分只分析这些角色低于目标等级的已装配驱动。",
-            roles=self._roles,
-            selected_character_ids=self._main_character_ids,
-        )
-        if dialog.exec() == QDialog.Accepted:
-            self._main_character_ids = set(dialog.selected_character_ids())
-            self._target_character_ids.update(self._main_character_ids)
-            self._save_preferences()
-            self._update_role_summaries()
-
-    def _save_preferences(self) -> None:
-        saver = getattr(self._service, "save_preferences", None)
-        if callable(saver):
-            preferences = dict(getattr(self._service, "load_preferences", lambda: {})())
-            preferences.update({
-                "target_character_ids": sorted(self._target_character_ids),
-                "main_character_ids": sorted(self._main_character_ids),
-                "strategy": self._strategy_key,
-                "target_grade": self._target_grade,
-                "rewind_qualities": list(self._rewind_options.qualities),
-                "rewind_drive_customization": self._rewind_options.drive_customization,
-            })
-            saver(preferences)
-
-    def _update_role_summaries(self) -> None:
-        if not self._roles and self._roles_worker is not None:
-            return
-        self._target_summary.setText(self._role_summary(self._target_character_ids, "未选择，请选择角色"))
-        self._main_summary.setText(self._role_summary(self._main_character_ids, "未选择，请选择角色"))
-
-    def _role_summary(self, character_ids: set[int], empty_text: str) -> str:
-        names = [self._role_names[identifier] for identifier in sorted(character_ids) if identifier in self._role_names]
-        if not names:
-            return empty_text
-        shown = "、".join(names[:3])
-        return shown if len(names) <= 3 else f"{shown} 等 {len(names)} 名"
-
     def _show_strategy_help(self) -> None:
-        QMessageBox.information(
-            self,
-            "培养策略说明",
-            "· 全面均衡：优先补培养角色中没达到目标评分的驱动，并兼顾库存\n"
-            "· 少角冲分：只看冲分角色，优先补缺分更多的驱动",
+        _ui_text = resolve_text_catalog(getattr(self, 'text_catalog', None)).render
+        message = QMessageBox(self)
+        message.setWindowTitle(_ui_text('rewind.page.show_strategy_help.qmessagebox'))
+        message.setIcon(QMessageBox.Information)
+        message.setTextFormat(Qt.PlainText)
+        message.setText(_ui_text('rewind.strategy.help_all_modes'))
+        message.exec()
+
+    def _show_grade_help(self) -> None:
+        _ui_text = resolve_text_catalog(getattr(self, 'text_catalog', None)).render
+        message = QMessageBox(self)
+        message.setTextFormat(Qt.PlainText)
+        message.setWindowTitle(_ui_text('rewind.page.show_grade_help.message.title'))
+        message.setIcon(QMessageBox.Icon.NoIcon)
+        message.setTextFormat(Qt.PlainText)
+        message.setText(
+            _ui_text('rewind.page.show_grade_help.message'),
         )
-
-    def _refresh_analysis(self) -> None:
-        token = object()
-        self._analysis_token = token
-        self._generate_button.setEnabled(False)
-        self._generate_button.setText("分析中…")
-        self._render_loading()
-        target_ids = tuple(sorted(self._target_character_ids))
-        primary_ids = tuple(sorted(self._main_character_ids))
-        strategy = self._strategy_value()
-        worker = WorkerThread(
-            target=lambda: self._service.analyze_for_targets(
-                target_character_ids=target_ids,
-                strategy=strategy,
-                primary_character_ids=primary_ids,
-                selection_limit=8,
-                target_grade=self._target_grade,
-            ),
-            parent=self,
-        )
-        self._analysis_worker = worker
-        worker.result_ready.connect(lambda analysis, current=token: self._on_analysis_ready(current, analysis))
-        worker.error.connect(lambda message, current=token: self._on_analysis_error(current, message))
-        worker.finished.connect(worker.deleteLater)
-        worker.start()
-
-    def _on_analysis_ready(self, token: object, analysis: object) -> None:
-        if token is not self._analysis_token or not isinstance(analysis, RewindShapeAnalysis):
-            return
-        self._generate_button.setEnabled(True)
-        self._generate_button.setText("生成方案")
-        if analysis.notice:
-            self._render_message("推荐提示", analysis.notice)
-            return
-        self._render_plans(analysis)
-
-    def _on_analysis_error(self, token: object, message: str) -> None:
-        if token is not self._analysis_token:
-            return
-        self._generate_button.setEnabled(True)
-        self._generate_button.setText("重新生成")
-        QMessageBox.warning(self, "生成推荐", message)
-        self._render_message("未生成推荐", message)
+        message.exec()
 
     def _render_loading(self) -> None:
-        self._render_message("正在生成推荐", "已打开倒带推荐，正在后台读取快照并匹配角色评分质量…")
+        self._render_message(resolve_text_catalog(self.text_catalog).render('rewind.results.generating'), resolve_text_catalog(self.text_catalog).render('rewind.results.loading'))
 
     def _render_message(self, title: str, detail: str) -> None:
         while self._result_tabs.count():
@@ -609,37 +541,40 @@ class _RewindRecommendationDialog(RewindExecutionUiMixin, RewindSlotUiMixin, QDi
         box = QVBoxLayout(page)
         box.setContentsMargins(18, 16, 18, 16)
         box.addStretch()
-        title_label = QLabel(title)
+        title_label = plain_label(title)
         title_label.setAlignment(Qt.AlignCenter)
         title_label.setStyleSheet(themed_style("font-size:16px;font-weight:700;color:#f0f6fc"))
         box.addWidget(title_label)
-        detail_label = QLabel(detail)
+        detail_label = plain_label(detail)
         detail_label.setAlignment(Qt.AlignCenter)
         detail_label.setWordWrap(True)
         detail_label.setStyleSheet(themed_style("color:#8b949e"))
         box.addWidget(detail_label)
         box.addStretch()
-        self._result_tabs.addTab(page, "推荐结果")
+        self._result_tabs.addTab(page, resolve_text_catalog(self.text_catalog).render('rewind.results.tab'))
 
     def _render_plans(self, analysis: RewindShapeAnalysis) -> None:
+        if analysis.dual_target is not None:
+            self._render_dual_results(analysis)
+            return
         recommendations = tuple(
             recommendation
             for plan in analysis.plans
             for recommendation in plan.recommendations
         ) or analysis.recommendations
         self._set_replacement_inventory_counts(dict(analysis.owned_shape_counts))
+        self._refresh_candidate_gaps(analysis, dual=False)
         self._apply_recommendations(recommendations)
         description = {
-            "balanced": "全面均衡推荐已生成；可继续手动调整八个槽位。",
-            "focused": "少角冲分推荐已生成；可继续手动调整八个槽位。",
-        }.get(analysis.strategy, "推荐已生成；可继续手动调整八个槽位。")
-        self._render_rewind_slots("推荐方案", description)
-
-
-def _matches_role_name(name: str, keyword: str) -> bool:
-    from src.ui.widgets import match_pinyin
-
-    return match_pinyin(name, keyword)
+            "balanced": resolve_text_catalog(self.text_catalog).render('rewind.results.balanced'),
+            "focused": resolve_text_catalog(self.text_catalog).render('rewind.results.focused'),
+        }.get(analysis.strategy, resolve_text_catalog(self.text_catalog).render('rewind.results.generated'))
+        if analysis.notice:
+            # 超出八种形状时没有推荐，提示放在标题说明里，八个空槽仍可手选。
+            title, description = resolve_text_catalog(self.text_catalog).render('rewind.results.notice'), analysis.notice
+        else:
+            title = resolve_text_catalog(self.text_catalog).render('rewind.results.recommended')
+        self._render_rewind_slots(title, description)
 
 
 def build_toolbox_page(window) -> QWidget:

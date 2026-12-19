@@ -21,10 +21,13 @@ Thumbs.db
 .env.*
 
 # Build outputs
-build/
+# 仅忽略根目录构建产物；领域内 build 目录属于项目源码。
+/build/
 dist/
 .coverage
 htmlcov/
+/.pytest_cache/
+/pytest-of-*/
 *.spec
 *.egg-info/
 
@@ -34,6 +37,8 @@ installer/output/
 installer/README.md
 
 # Runtime data
+# 数据根的本机进程锁，不是依赖锁文件；保留 uv.lock/Cargo.lock 的原跟踪规则。
+/.ndc-data.lock
 /logs/
 /scanned_images/
 /identify_captures/
@@ -46,11 +51,13 @@ config/update_config.json
 
 # 开发者本机数据、生成的数据库和本地运行组件
 /config/game_raw/
+/config/mods-plugin/
 /game_dumps/
 /local_game_data/
 nte_capture*.json
 *.sqlite3
 !/data/game_static.sqlite3
+!/data/role_catalog/game_static.sqlite3
 !/data/app_shared.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
@@ -61,8 +68,36 @@ nte_capture*.json
 /third_party/mods-plugin/workspace/NTE_SDK.bin
 /third_party/mods-plugin/workspace/NTE_SDK.checksum
 /third_party/mods-plugin/workspace/.nte-drive-calc-managed.json
+# The versioned legacy component is required to reproduce the frozen bundle.
+!/third_party/mods-plugin/workspace/NTE_Capture.dll
 /app_shared.sqlite3
 
 # Temporary OCR and scan artifacts
 *.log
 *.tmp
+/.codex/
+
+# Local battle-damage audit ledgers (may contain account-specific evidence)
+/docs/local-audits/
+/output/
+/config/component-backups/
+/config/work_mode.json
+/config/plugins.json
+/config/component_upgrade_pending
+/config/performance.json
+/config/quick_wheel.json
+/maintenance/data-recovery/
+
+# Private component source trees and sensitive development artifacts
+/analysis-core/
+/nte-analysis-core/
+/nte-analysis-core-windows-x64.zip
+.pnpm-store/
+*.pdb
+*.dmp
+*.pcap
+*.pcapng
+*.usmap
+*.key
+*.pfx
+*.p12

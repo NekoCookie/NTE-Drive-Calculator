@@ -1,6 +1,10 @@
-# NTE Core - Windows x64
+# NTE Core build variant
 
-- Local JSON-RPC 2.0 over NDJSON stdio sidecar for third-party integrations.
-- Does not open a network port and does not include desktop UI images or windowing dependencies.
-- Read CLI_PROTOCOL.md or CLI_PROTOCOL_ZH.md before integrating.
-- The executable is compressed with UPX -9 and integrity-tested before packaging.
+The executable here is identical to the Core in the native-capture component bundle.
+The authoritative build options, source revision, input digest and validation boundaries are recorded in
+[the Core source declaration](../native-capture/core/SOURCE.md) and
+[the paired component manifest](../native-capture/component-bundle.json).
+
+The native and packet entries preserve separate sources. Common observation envelopes retain unknown
+payloads; calculation interpretation belongs to the independent analysis component.
+Updating files does not update an already running game process. See the component manifest for the paired runtime.

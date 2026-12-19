@@ -1,13 +1,9 @@
-# nte-core 对应源码
+# Native Core source
 
-本仓库随附的 `bin/nte-core.exe` 来自 `kongbaiz/nte-dps-toolkit`：
+Base commit: cc0604c94dab31c0730092b1f7208cbe764e5c73. Core build input digest: 60c0d9117d6dc3b378f4c3d424b8393b28fe90ca8dbb24c8fd41fe8d33d648c3.
 
-- 二进制版本：`0.3.9`（`nte-core version --json`）
-- 源码：<https://github.com/kongbaiz/nte-dps-toolkit>
-- 发布标签：[`v0.3.9-build-119-e87d7a4`](https://github.com/kongbaiz/nte-dps-toolkit/releases/tag/v0.3.9-build-119-e87d7a4)
-- 源码提交：[`e87d7a405115f071d2a52a103a2ebcccaacfe0a3`](https://github.com/kongbaiz/nte-dps-toolkit/commit/e87d7a405115f071d2a52a103a2ebcccaacfe0a3)
-- 发布文件：`nte-core-windows-x64.zip`
-- 发布压缩包 SHA-256：`922CA749A928D9E034023E9006FD73A044D859DF45676D941C98C9042AC292CE`
-- 许可证：本目录的 `LICENSE`（AGPL-3.0）
+Merged Release x64 Core 0.4.8 with cli features and embedded core data resources; desktop and private MCP features are disabled. Source paths are remapped. Root Cargo, build.rs, src and res inputs are hashed as sorted relative-path/content-SHA256 pairs.
 
-本文件与二进制一同提供，以满足上游组件的源码获取说明要求。二进制 SHA-256、协议文件与其第三方依赖声明见 `COMPONENT.md` 和同目录文件。
+Current role/equipment projections and typed pause evidence are retained. Menu-only transitions do not extend battle end; overlapping skill transitions still do. Seven menu regressions, thirteen native clock tests (with overlap) and the embedded-resource test passed. Version and offline packet hello/shutdown were verified. Independent analysis Core is unchanged.
+
+Existing protected DLLs, signatures, loader and licenses are retained byte-for-byte. No game deployment or current-build live acceptance was performed.

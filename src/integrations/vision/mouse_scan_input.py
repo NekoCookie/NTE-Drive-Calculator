@@ -8,10 +8,31 @@ import random
 import time
 from dataclasses import dataclass
 from typing import Callable, Protocol
+from src.integrations.runtime.operation_guard import GuardedGuiInput, OperationGuard, require_operation
 
 
 def _round_half_up(value: float) -> int:
     return int(math.floor(float(value) + 0.5))
+
+
+def inventory_top_reset_swipe_points(
+    *,
+    left: int,
+    top: int,
+    width: int,
+    height: int,
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Return the count-independent top-to-bottom list-reset swipe points.
+
+    The incremental scanner uses the reverse bottom-to-top motion.  Full scans
+    drag from the matching upper point to the lower point once before their
+    existing navigation begins.
+    """
+
+    center_x = int(left) + max(1, int(width)) // 2
+    start_y = int(top) + _round_half_up(max(1, int(height)) * 300 / 1440)
+    end_y = int(top) + _round_half_up(max(1, int(height)) * 1300 / 1440)
+    return (center_x, start_y), (center_x, end_y)
 
 
 @dataclass(frozen=True)
@@ -110,6 +131,15 @@ class MouseScanInput(Protocol):
 
     def scroll(self, position: tuple[int, int], amount: int) -> None: ...
 
+    def drag(
+        self,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        *,
+        hold_seconds: float,
+        duration_seconds: float,
+    ) -> None: ...
+
     def release_left(self) -> None: ...
 
 
@@ -123,11 +153,13 @@ class PyAutoGuiMouseScanInput:
         rng: random.Random | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         disable_pyautogui_pause: bool = False,
+        operation_guard: OperationGuard | None = None,
     ) -> None:
+        self.operation_guard = operation_guard
         import pyautogui
 
-        self._pyautogui = pyautogui
-        self._pyautogui.FAILSAFE = True
+        pyautogui.FAILSAFE = True
+        self._pyautogui = GuardedGuiInput(pyautogui, operation_guard)
         self._randomization = randomization or MouseInputRandomization()
         self._rng = rng or random.Random()
         self._sleep = sleep_fn
@@ -138,6 +170,7 @@ class PyAutoGuiMouseScanInput:
         return {"_pause": False} if self._disable_pyautogui_pause else {}
 
     def click(self, position: tuple[int, int], *, content_height: int) -> tuple[int, int]:
+        require_operation(self.operation_guard, "interface_input")
         self._last_scroll_position = None
         target = self._randomization.jitter_position(position, content_height, self._rng)
         self._pyautogui.mouseUp(button="left", **self._pause_kwargs())
@@ -155,6 +188,7 @@ class PyAutoGuiMouseScanInput:
         return target
 
     def scroll(self, position: tuple[int, int], amount: int) -> None:
+        require_operation(self.operation_guard, "interface_input")
         import ctypes
 
         if position != self._last_scroll_position:
@@ -164,10 +198,39 @@ class PyAutoGuiMouseScanInput:
                 **self._pause_kwargs(),
             )
             self._last_scroll_position = position
-        # Preserve the reference implementation's Windows wheel delta while
-        # moving to the scroll anchor only once for the nine-command sequence.
+        # 保持既有 Windows 滚轮增量；九次滚动序列共用锚点，避免每次重复移动。
+        require_operation(self.operation_guard, "interface_input")
         ctypes.windll.user32.mouse_event(0x0800, 0, 0, int(amount), 0)
         self._sleep(self._randomization.after_scroll_seconds(self._rng))
+
+    def drag(
+        self,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        *,
+        hold_seconds: float,
+        duration_seconds: float,
+    ) -> None:
+        """Perform one deliberate list-reset drag without click jitter."""
+        require_operation(self.operation_guard, "interface_input")
+        self._last_scroll_position = None
+        self._pyautogui.mouseUp(button="left", **self._pause_kwargs())
+        self._pyautogui.moveTo(
+            *start,
+            duration=0.15,
+            **self._pause_kwargs(),
+        )
+        self._pyautogui.mouseDown(button="left", **self._pause_kwargs())
+        try:
+            self._sleep(float(hold_seconds))
+            self._pyautogui.moveTo(
+                *end,
+                duration=float(duration_seconds),
+                **self._pause_kwargs(),
+            )
+            self._sleep(0.3)
+        finally:
+            self._pyautogui.mouseUp(button="left", **self._pause_kwargs())
 
     def between_items(self) -> None:
         self._sleep(self._randomization.between_items_seconds(self._rng))

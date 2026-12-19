@@ -1,3 +1,4 @@
+# 执行鼠标扫描后的装备状态同步。
 """Mouse-driven equipment state synchronization after a full visual scan."""
 
 from __future__ import annotations
@@ -5,7 +6,9 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections import Counter
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -17,12 +20,31 @@ from src.integrations.vision.equipment_state_detection import (
     TRASH_BUTTON_CENTER,
     lock_to_discard_confirmation_visible,
 )
-from src.scanner.window_capture import game_content_rect
+from src.integrations.vision.window_capture import game_content_rect
 from src.utils.image_io import imread_unicode
 from src.utils.logger import logger
 
 
 EQUIPMENT_STATES = {"normal", "locked", "discarded"}
+
+
+@dataclass(frozen=True)
+class MouseStateIssue:
+    """One pre-action issue, retained for the final account-local UI notice."""
+
+    index: int
+    target_state: str
+    reason: str
+    expected_state: str | None = None
+    detected_state: str | None = None
+
+
+@dataclass(frozen=True)
+class MouseStateSyncResult:
+    """Verified state changes plus pre-action rows skipped without state input."""
+
+    applied_count: int
+    issues: tuple[MouseStateIssue, ...] = ()
 
 
 class MouseStateScanner(Protocol):
@@ -54,14 +76,16 @@ class MouseEquipmentStateSync:
         popup_detector: Callable[[Any], bool] = lock_to_discard_confirmation_visible,
         identity_verifier: Callable[[int, Any], bool] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        check_current: Callable[[], None] | None = None,
     ) -> None:
         self.scanner = scanner
         self.state_detector = state_detector
         self.popup_detector = popup_detector
         self.identity_verifier = identity_verifier or self._reference_panel_matches
         self.sleep_fn = sleep_fn
+        self.check_current = check_current
 
-    def sync(self, total_items: int, state_changes: list[dict[str, Any]]) -> int:
+    def sync(self, total_items: int, state_changes: list[dict[str, Any]]) -> MouseStateSyncResult:
         started = time.perf_counter()
         total = int(total_items)
         changes = self._validated_changes(total, state_changes)
@@ -72,8 +96,9 @@ class MouseEquipmentStateSync:
                 applied=0,
                 started=started,
                 transitions={},
+                issues=(),
             )
-            return 0
+            return MouseStateSyncResult(applied_count=0)
 
         pages = self.scanner.layout.page_slots(total)
         by_index = {slot.index: slot for page in pages for slot in page}
@@ -81,30 +106,48 @@ class MouseEquipmentStateSync:
         frame = self.scanner._capture_frame()
         applied = 0
         transitions: dict[str, int] = {}
+        issues: list[MouseStateIssue] = []
         try:
             initial_last_slot = pages[-1][-1]
             if self.scanner._wait_for_selected_panel(initial_last_slot, 0) is None:
                 raise RuntimeError("状态管理启动时游戏未保持在扫描结束的最后一件驱动")
             for change in changes:
                 self._check_stopped()
+                if self.check_current is not None:
+                    self.check_current()
                 slot = by_index[int(change["index"])]
                 while current_page > slot.page:
                     frame = self._scroll_previous_page(frame, current_page)
                     current_page -= 1
                 frame = self._select_slot(frame, slot)
-                if self.identity_verifier is not None and not self.identity_verifier(slot.index, frame.image):
-                    raise RuntimeError(
-                        f"第 {slot.index} 件详情与扫描截图不一致，"
-                        "已停止以避免操作错误驱动"
-                    )
+                try:
+                    identity_matches = self.identity_verifier(slot.index, frame.image)
+                except OSError:
+                    # Reference-image I/O failures are local, before any state action.
+                    identity_matches = False
+                self._check_stopped()
+                if not identity_matches:
+                    issues.append(MouseStateIssue(
+                        index=slot.index, target_state=str(change["target_state"]),
+                        reason="identity_mismatch",
+                    ))
+                    continue
                 detected = self.state_detector(frame.image)
                 expected_current = str(change["current_state"])
                 if detected != expected_current:
-                    raise RuntimeError(
-                        f"第 {slot.index} 件状态与固定计划不一致："
-                        f"画面为 {detected}，计划为 {expected_current}"
+                    issue = MouseStateIssue(
+                        index=slot.index,
+                        reason="state_mismatch",
+                        expected_state=expected_current,
+                        detected_state=detected,
+                        target_state=str(change["target_state"]),
                     )
+                    issues.append(issue)
+                    continue
                 target = str(change["target_state"])
+                if self.check_current is not None:
+                    self.check_current()
+                # 单件状态动作已开始后完成原确认流程，再复核下一件，避免悬挂确认弹窗。
                 frame = self._apply_transition(frame, detected, target)
                 frame, verified = self._wait_for_state(frame, target)
                 if verified != target:
@@ -116,8 +159,7 @@ class MouseEquipmentStateSync:
                 transition = f"{detected}->{target}"
                 transitions[transition] = transitions.get(transition, 0) + 1
                 logger.info(
-                    f"[鼠标状态管理] 已复核 raw_drive_{slot.index:04d} "
-                    f"{detected} -> {target}"
+                    f"[鼠标状态管理] 已复核状态变更 {detected} -> {target}"
                 )
         except BaseException as exc:
             self._write_report(
@@ -126,17 +168,22 @@ class MouseEquipmentStateSync:
                 applied=applied,
                 started=started,
                 transitions=transitions,
+                issues=tuple(issues),
                 failure_type=type(exc).__name__,
             )
             raise
         self._write_report(
-            status="complete",
+            status="complete_with_skips" if issues else "complete",
             requested=len(changes),
             applied=applied,
             started=started,
             transitions=transitions,
+            issues=tuple(issues),
         )
-        return applied
+        return MouseStateSyncResult(
+            applied_count=applied,
+            issues=tuple(issues),
+        )
 
     @staticmethod
     def _validated_changes(total: int, state_changes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -243,15 +290,18 @@ class MouseEquipmentStateSync:
         applied: int,
         started: float,
         transitions: dict[str, int],
+        issues: tuple[MouseStateIssue, ...],
         failure_type: str | None = None,
     ) -> None:
         payload: dict[str, Any] = {
-            "schema": "mouse-equipment-state-sync-report-v1",
+            "schema": "mouse-equipment-state-sync-report-v3",
             "status": status,
             "requested": int(requested),
             "applied": int(applied),
             "transitions": dict(sorted(transitions.items())),
             "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 3),
+            "skipped": len(issues),
+            "issue_counts": dict(sorted(Counter(issue.reason for issue in issues).items())),
         }
         if failure_type:
             payload["failure_type"] = failure_type

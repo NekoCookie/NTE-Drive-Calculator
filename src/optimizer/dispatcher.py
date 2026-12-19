@@ -1,8 +1,7 @@
 # 分配算法的调度入口。
 """Dispatch facade that selects the requested allocation strategy."""
 
-from src.optimizer.role_priority_strategy import RolePriorityStrategy
-from src.optimizer.global_optimal_strategy import GlobalOptimalStrategy
+from src.optimizer.strategies.role_priority_strategy import RolePriorityStrategy
 from src.optimizer.contracts import (
     AllocationResult,
     CandidatePool,
@@ -11,7 +10,7 @@ from src.optimizer.contracts import (
     STRATEGY_MODES,
     StrategyMode,
 )
-from src.domain.stat_catalog import StatCatalog
+from src.domain.equipment.properties.stat_catalog import StatCatalog
 
 
 class DispatcherEngine:
@@ -24,23 +23,21 @@ class DispatcherEngine:
         *,
         core_set_targets: dict[str, str | None] | None = None,
         stat_catalog: StatCatalog | None = None,
+        blueprint_combo_limit: int = 2000,
+        cancel_check=None,
     ):
-        self.strategies = {
-            "role_priority": RolePriorityStrategy(
+        strategy = RolePriorityStrategy(
                 roles_db,
                 sets_db,
                 blueprints_db,
                 core_set_targets=core_set_targets,
                 stat_catalog=stat_catalog,
-            ),
-            "global_optimal": GlobalOptimalStrategy(
-                roles_db,
-                sets_db,
-                blueprints_db,
-                core_set_targets=core_set_targets,
-                stat_catalog=stat_catalog,
-            ),
-        }
+            )
+        strategy.configure_execution(
+            combo_limit=blueprint_combo_limit,
+            cancel_check=cancel_check,
+        )
+        self.strategies = {"role_priority": strategy}
 
     def execute_dispatch(
         self,
@@ -58,7 +55,7 @@ class DispatcherEngine:
         strategy = self.strategies.get(mode)
 
         if not strategy:
-            raise ValueError(f"未知的调度模式 [{mode}]，支持的模式: {list(STRATEGY_MODES)}")
+            raise ValueError(f"未知的调度模式 [{mode}]，支持的模式: {list(STRATEGY_MODES)}")  # ui-text: internal
 
         if mode == "role_priority":
             return strategy.execute(
@@ -69,5 +66,3 @@ class DispatcherEngine:
                 priority_groups=priority_groups,
                 crit_rate_caps=crit_rate_caps,
             )
-        crit_priority_modes = {}
-        return strategy.execute(candidate_pool, priority_list, custom_sets, crit_priority_modes)

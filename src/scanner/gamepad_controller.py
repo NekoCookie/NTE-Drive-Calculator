@@ -3,16 +3,31 @@
 
 import gc
 import os
-import shutil
+from pathlib import Path
+
+from src.domain.localization.catalog import localized_text
+from src.integrations.vision.capture_files import (
+    capture_output_lease, create_capture_directory, freeze_capture_stage,
+    prepare_capture_publication, publish_capture_files,
+)
 import time
 from dataclasses import dataclass
 from typing import Literal
+from src.integrations.runtime.operation_guard import OperationGuard, bind_stop_guard, require_operation
 
 import mss
 import mss.tools
 import numpy as np
 
-from src.scanner.window_capture import capture_foreground_window, game_content_rect
+from src.integrations.vision.mouse_scan_input import (
+    PyAutoGuiMouseScanInput,
+    inventory_top_reset_swipe_points,
+)
+from src.integrations.vision.window_capture import (
+    capture_foreground_window,
+    game_content_rect,
+    get_foreground_client_rect,
+)
 from src.utils.logger import logger
 from src.utils.perf import log_perf
 
@@ -143,14 +158,16 @@ def _format_vigem_error(exc: Exception) -> str:
         "1. 先重启电脑，再重新打开本程序。\n"
         "2. 如果仍然报错，打开开始菜单里的 NTE Drive Calc -> Install ViGEmBus Driver 重新安装/修复驱动。\n"
         "3. 修复后再次重启电脑。\n\n"
-        f"原始错误: {raw}"
+        f"原始错误: {raw}"  # ui-text: internal
     )
 
 
 class GamepadScanner:
     MAX_INVENTORY_COUNT = 2000
 
-    def __init__(self, output_dir="scanned_images"):
+    def __init__(self, output_dir="scanned_images", *, operation_guard: OperationGuard | None = None):
+        self.operation_guard = bind_stop_guard(operation_guard, lambda: self._stopped)
+        require_operation(operation_guard, "interface_input")
         self.output_dir = output_dir
         self.capture_dir = output_dir
         os.makedirs(self.output_dir, exist_ok=True)
@@ -158,6 +175,7 @@ class GamepadScanner:
         self.cols = 7
         self._closed = False
         self.action_profile = DEFAULT_SCAN_PROFILE
+        self._inventory_reset_input: PyAutoGuiMouseScanInput | None = None
 
         logger.info("正在连接虚拟 Xbox 360 手柄...")
         try:
@@ -195,39 +213,41 @@ class GamepadScanner:
 
     def emergency_stop(self):
         logger.error("\n" + "!" * 50)
-        logger.error("接收到 F12 指令，已紧急停止")
+        logger.error("接收到全局停止键指令，已紧急停止")
         logger.error("!" * 50)
         self._stopped = True
 
-    def _clear_output_images(self):
-        image_exts = {".png", ".jpg", ".jpeg", ".bmp"}
-        removed = 0
-        for name in os.listdir(self.output_dir):
-            path = os.path.join(self.output_dir, name)
-            if os.path.isfile(path) and os.path.splitext(name)[1].lower() in image_exts:
-                os.remove(path)
-                removed += 1
-        if removed:
-            logger.info(f"全量扫描前已清理旧截图 {removed} 张。")
+    def _prepare_temp_output(self) -> None:
+        self.capture_dir = create_capture_directory(self.output_dir)
 
-    def _prepare_temp_output(self):
-        self.capture_dir = os.path.join(self.output_dir, "temp")
-        if os.path.exists(self.capture_dir):
-            shutil.rmtree(self.capture_dir, ignore_errors=True)
-        os.makedirs(self.capture_dir, exist_ok=True)
+    def _drag_inventory_list_to_top(self) -> None:
+        """Run the mouse list reset before the established gamepad scan path."""
 
-    def _commit_temp_output(self):
-        self._clear_output_images()
-        moved = 0
-        for name in sorted(os.listdir(self.capture_dir)):
-            src = os.path.join(self.capture_dir, name)
-            dst = os.path.join(self.output_dir, name)
-            if os.path.isfile(src):
-                shutil.move(src, dst)
-                moved += 1
-        shutil.rmtree(self.capture_dir, ignore_errors=True)
-        self.capture_dir = self.output_dir
-        logger.success(f"全量扫描截图已写入根目录，共 {moved} 张。")
+        if self._stopped:
+            return
+        input_driver = getattr(self, "_inventory_reset_input", None)
+        if input_driver is None:
+            input_driver = PyAutoGuiMouseScanInput(operation_guard=self.operation_guard)
+            self._inventory_reset_input = input_driver
+        rect = get_foreground_client_rect()
+        left, top, width, height = game_content_rect(rect.width, rect.height)
+        start, end = inventory_top_reset_swipe_points(
+            left=rect.left + left,
+            top=rect.top + top,
+            width=width,
+            height=height,
+        )
+        input_driver.drag(start, end, hold_seconds=0.3, duration_seconds=0.6)
+
+    def _commit_temp_output(self) -> None:
+        # 独立截图调用也使用精确发布；正式 Calc 流水线等待 DB 授权，不调用此入口。
+        with capture_output_lease(self.output_dir):
+            count = len(list(Path(self.capture_dir).glob("raw_drive_*.png")))
+            stage = freeze_capture_stage(self.output_dir, self.capture_dir, count)
+            result = publish_capture_files(prepare_capture_publication(stage))
+            if result.status != "published":
+                raise RuntimeError(result.message or "截图整理未完成，请核对本次暂存。")
+            self.capture_dir = self.output_dir
 
     def capture_panel(self, sct, counter):
         total_start = time.perf_counter()
@@ -254,6 +274,7 @@ class GamepadScanner:
         return getattr(self, "action_profile", DEFAULT_SCAN_PROFILE)
 
     def push_left_joystick(self, x, y, hold_seconds=None, settle_seconds=None):
+        require_operation(getattr(self, "operation_guard", None), "interface_input")
         profile = self._profile()
         if hold_seconds is None:
             hold_seconds = profile.move_hold_seconds
@@ -261,12 +282,15 @@ class GamepadScanner:
             settle_seconds = profile.move_settle_seconds
         self.gamepad.left_joystick_float(x_value_float=x, y_value_float=y)
         self.gamepad.update()
-        time.sleep(hold_seconds)
-        self.gamepad.left_joystick_float(x_value_float=0.0, y_value_float=0.0)
-        self.gamepad.update()
+        try:
+            time.sleep(hold_seconds)
+        finally:
+            self.gamepad.left_joystick_float(x_value_float=0.0, y_value_float=0.0)
+            self.gamepad.update()
         time.sleep(settle_seconds)
 
     def _press_button(self, button, hold_seconds=None, settle_seconds=None):
+        require_operation(getattr(self, "operation_guard", None), "interface_input")
         profile = self._profile()
         if hold_seconds is None:
             hold_seconds = profile.button_hold_seconds
@@ -274,9 +298,11 @@ class GamepadScanner:
             settle_seconds = profile.button_settle_seconds
         self.gamepad.press_button(button=button)
         self.gamepad.update()
-        time.sleep(hold_seconds)
-        self.gamepad.release_button(button=button)
-        self.gamepad.update()
+        try:
+            time.sleep(hold_seconds)
+        finally:
+            self.gamepad.release_button(button=button)
+            self.gamepad.update()
         time.sleep(settle_seconds)
 
     def _press_a(self):
@@ -460,7 +486,7 @@ class GamepadScanner:
         reasons = []
         for index, rules in enumerate(self._profile().vision.detail_page_rule_groups, start=1):
             matched, reason = self._evaluate_vision_rules(image, rules)
-            group_reason = f"详情规则组{index}: {reason}"
+            group_reason = localized_text(None, 'auto.scanner.gamepad_controller.looks_like_detail_page.fea03910b', '详情规则组{index}: {reason}', index=f'{index}', reason=f'{reason}')
             if matched:
                 return True, group_reason
             reasons.append(group_reason)
@@ -613,7 +639,7 @@ class GamepadScanner:
             return True
         return False
 
-    def sync_equipment_states(self, total_drives: int, state_changes: list[dict], action_mode: str = "default") -> int:
+    def sync_equipment_states(self, total_drives: int, state_changes: list[dict], action_mode: str = "default", *, check_current=None) -> int:
         profile = GamepadActionProfile.state_management("hmt" if action_mode == "hmt" else "cn")
         changes = sorted(
             (
@@ -635,6 +661,8 @@ class GamepadScanner:
             # Two down-stick inputs consistently focus the last physical item
             # of the last row. This origin differs from the S-path end on odd
             # rows, so it must not be derived from ``positions[-1]``.
+            if check_current is not None:
+                check_current()
             self._activate_and_focus_last_inventory_equipment()
             curr_row, curr_col = self._last_inventory_position(int(total_drives))
             applied = 0
@@ -672,6 +700,9 @@ class GamepadScanner:
                     f"准备同步状态: raw_drive_{index:04d} "
                     f"{change.get('current_state')} -> {change.get('target_state')}"
                 )
+                if check_current is not None:
+                    check_current()
+                # 已开始的单件动作保持原确认与退场；新配置只撤销尚未开始的后续装备。
                 changed = self._sync_selected_equipment_state_with_profile(
                     change.get("current_state"),
                     change.get("target_state"),
@@ -700,8 +731,11 @@ class GamepadScanner:
             raise ValueError("全量扫描需要先填写库存数量。")
         total_drives = int(total_drives)
         if not 0 < total_drives <= self.MAX_INVENTORY_COUNT:
-            raise ValueError(f"库存数量必须在 1-{self.MAX_INVENTORY_COUNT} 之间。")
+            raise ValueError(f"库存数量必须在 1-{self.MAX_INVENTORY_COUNT} 之间。")  # ui-text: internal
 
+        self._drag_inventory_list_to_top()
+        if self._stopped:
+            return 0
         logger.info("\n====== 发送撞墙唤醒信号 ======")
         self.push_left_joystick(-1.0, 0.0)
         time.sleep(profile.wall_wake_settle_seconds)
