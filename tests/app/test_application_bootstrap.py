@@ -46,7 +46,7 @@ def test_frozen_nonocr_launch_does_not_register_or_import_backend(tmp_path, monk
 def test_import_main_window_does_not_initialize_account_or_runtime_paths():
     # 新进程覆盖真实冷导入，避免被 sys.modules 缓存或替身绑定的残留影响。
     code = """
-import os, pathlib, sqlite3
+import os, pathlib, sqlite3, sys
 def forbidden(*args, **kwargs):
     raise AssertionError('ordinary import created runtime data')
 os.makedirs = forbidden
@@ -54,6 +54,7 @@ pathlib.Path.mkdir = forbidden
 sqlite3.connect = forbidden
 before = {key: value for key, value in os.environ.items() if key.startswith('NTE_')}
 import src.ui.app
+assert "src.services.battle_report.build.offline_analysis" not in sys.modules
 assert {key: value for key, value in os.environ.items() if key.startswith('NTE_')} == before
 print('IMPORT_OK: no runtime directories, SQLite connection or NTE path mutation')
 """

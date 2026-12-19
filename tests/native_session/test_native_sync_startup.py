@@ -67,3 +67,60 @@ def test_calc_before_login_waits_then_syncs_and_recovers_after_return_to_login()
     finally:
         lease.close()
         session.close()
+
+
+def test_repeated_not_ready_explains_wait_until_a_complete_snapshot_arrives():
+    from src.integrations.native_core.nte_core_protocol import NteCoreRpcError
+
+    class WaitingCore(ChangeCore):
+        waiting = True
+
+        def call(self, method, params, **kwargs):
+            if method == "native.snapshot.refresh" and self.waiting:
+                raise NteCoreRpcError({"code": -32000, "message": "not_ready"})
+            return super().call(method, params, **kwargs)
+
+    core, now = WaitingCore(), [0.0]
+    session = NativeGameSession(lambda: core, lambda _cap: None)
+    lease = session.inventory_client()
+    lease._changes = NativeSnapshotChanges(clock=lambda: now[0])
+    lease.start_capture(profile="inventory")
+    try:
+        for moment in (0, 2, 5, 10, 21, 22):
+            now[0] = moment
+            pending = lease.status()
+            assert not pending["native_snapshot_ready"]
+            if moment >= 21:
+                assert "环境检测" in pending["message"]
+        core.waiting = False
+        now[0] = 40
+        ready = lease.status()
+        assert ready["native_snapshot_ready"]
+        assert "环境检测" not in ready["message"]
+    finally:
+        lease.close()
+        session.close()
+
+
+@pytest.mark.parametrize("code", ["NATIVE_MAPPING_UNSUPPORTED", "NATIVE_CAPABILITY_MISSING"])
+def test_projection_failure_takes_priority_over_not_ready_message(code):
+    from src.integrations.native_core.nte_core_protocol import NteCoreRpcError
+
+    class UnsupportedCore(ChangeCore):
+        def call(self, method, params, **kwargs):
+            if method == "native.snapshot.refresh":
+                raise NteCoreRpcError({"code": -32000, "message": "not_ready", "data": {"domain_code": code}})
+            return super().call(method, params, **kwargs)
+
+    core = UnsupportedCore()
+    session = NativeGameSession(lambda: core, lambda _cap: None)
+    lease = session.inventory_client()
+    lease.start_capture(profile="inventory")
+    try:
+        with pytest.raises(NteCoreRpcError) as failure:
+            lease.status()
+        assert failure.value.domain_code == code
+        assert not lease.snapshot_ready
+    finally:
+        lease.close()
+        session.close()

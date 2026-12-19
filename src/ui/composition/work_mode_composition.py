@@ -1,6 +1,7 @@
 # 在组合根注入唯一模式策略、原生会话和后台观察所有者。
+from src.integrations.game_runtime.native_capture_process import native_capture_game_pid
 from src.integrations.native_core.nte_core import NteCoreClient
-from src.integrations.components.native_plugin_bundle import resolve_bundled_native_core
+from src.integrations.components.native_plugin_bundle import resolve_native_session_bundle
 from src.services.native_session.session import NativeGameSession
 from src.services.work_modes.service import WorkModeService
 from src.services.work_modes.runtime import WorkModeRuntime
@@ -26,12 +27,17 @@ def initialize_mode_policy(window):
 
     window.operation_guard = require_operation
     window.operation_generation = lambda: (window.work_mode_service.operation_revision, window.app_context.generation)
-    window.native_game_session = NativeGameSession(
-        factory=lambda: NteCoreClient(
-            executable=resolve_bundled_native_core(window.app_context.paths.root),
+
+    def native_client():
+        executable, expected = resolve_native_session_bundle(window.app_context.paths.root)
+        return NteCoreClient(
+            executable=executable, bundle_capabilities=expected,
             cwd=window.app_context.paths.app_dir, required_source="native",
             data_dir=window.app_context.account.log_dir / "nte_core" / "raw_capture",
-        ), guard=window.operation_guard,
+        )
+
+    window.native_game_session = NativeGameSession(
+        game_pid=native_capture_game_pid, factory=native_client, guard=window.operation_guard,
         context_key=lambda: (window.app_context.account.active_account_id, window.app_context.generation),
         diagnostics_enabled=lambda: (window.work_mode_service.allowed("diagnostics")
                                      and bool(window._get_sync_settings().get("raw_capture_enabled"))),
@@ -41,16 +47,14 @@ def initialize_mode_policy(window):
 def initialize_mode_runtime(window):
     from src.app.context import CallbackAccountLifecycle
     from src.features.settings.performance.controller import PerformanceController
-    from src.features.settings.native_plugin_update_controller import NativePluginUpdateController
-    from src.services.components.maintenance import NativePluginMaintenance, active_feature_update_hint
     from src.integrations.performance.presentmon import PresentMon
-    from src.integrations.game_runtime.native_capture_process import native_capture_game_pid
 
     window.performance_controller = PerformanceController(
         context=window.app_context, policy=window.work_mode_service,
         read_status=window.native_game_session.read_performance_status,
         control=window.native_game_session.configure_performance,
         trace_control=window.native_game_session.control_performance_trace,
+        trace_supported=window.native_game_session.supports_performance_trace,
         frames=PresentMon(window.app_context.paths.root / "third_party/presentmon/PresentMon.exe",
                           native_capture_game_pid), parent=window,
     )
@@ -88,35 +92,12 @@ def initialize_mode_runtime(window):
     window.auto_sync_controller = AutoSyncController(
         window=window, policy=window.work_mode_service,
         request_check=window.work_mode_controller.check,
+        handoff=window.native_game_session.yield_to_dps,
         request_enable_preflight=window.work_mode_controller.begin_sync_enable,
         text_catalog=getattr(window, 'text_catalog', None),
     )
     window.work_mode_controller.attach_sync_enable_action(lambda: window.auto_sync_controller.set_enabled(True))
 
-    def check_update_blockers():
-        if window.work_mode_controller.is_transitioning:
-            raise RuntimeError('工作模式正在切换，请完成后更新。')
-        if window.battle_report_controller.is_running():
-            raise RuntimeError(active_feature_update_hint('battle_report'))
-        active_owner = window.global_hotkey_manager.active_owner
-        if active_owner is not None:
-            raise RuntimeError(active_feature_update_hint(active_owner))
-
-    maintenance = NativePluginMaintenance(
-        session=window.native_game_session, sync=window.auto_sync_controller,
-        performance=window.performance_controller, check_blockers=check_update_blockers,
-        reconnect=window.work_mode_controller.check,
-    )
-    window.native_plugin_update_controller = NativePluginUpdateController(
-        context=window.app_context, policy=window.work_mode_service,
-        session=window.native_game_session, loader=window._mod_plugin_loading_service,
-        generation=window.operation_generation, maintenance=maintenance, parent=window,
-    )
-    window.app_context.register_account_lifecycle(CallbackAccountLifecycle(
-        is_running=lambda: window.native_plugin_update_controller.running,
-        stop=window.native_plugin_update_controller.stop_for_account,
-        rebuild=lambda _account: None, start=lambda: None,
-    ))
     window.operation_entry = window.work_mode_controller.operation_entry
     window.operation_unavailable = window.work_mode_controller.operation_unavailable
 

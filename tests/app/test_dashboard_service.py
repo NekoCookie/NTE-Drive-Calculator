@@ -75,6 +75,11 @@ class DashboardServiceTests(unittest.TestCase):
                 static_database_path=PROJECT_ROOT / "data" / "game_static.sqlite3",
             ).load()
 
+            overview = DashboardService(
+                user_database, static_database_path=PROJECT_ROOT / "data" / "game_static.sqlite3",
+                include_details=False,
+            ).load()
+            self.assertEqual({k: v for k, v in dashboard.items() if k not in {"static", "recent_change"}}, overview)
             self.assertEqual("工作台测试", dashboard["account"]["account_name"])
             self.assertEqual(second, dashboard["inventory"]["snapshot_id"])
             self.assertEqual(2, dashboard["inventory"]["stored_item_count"])

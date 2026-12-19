@@ -180,33 +180,6 @@ def test_disable_during_recovery_does_not_restart(owner):
     assert len(starts) == 1 and not policy.settings.auto_sync_enabled
 
 
-def test_plugin_update_stops_subscription_without_changing_saved_switch(owner):
-    c, window, policy, starts, jobs, watchers, _app = owner
-    found(watchers[-1])
-    assert len(starts) == 1
-    revision = policy.settings.revision
-    c.suspend_for_plugin_update()
-    assert policy.settings.auto_sync_enabled and policy.settings.revision == revision
-    assert window._inventory_sync_service.requested
-    jobs.pop(0)()
-    for _ in range(3):
-        c.refresh()
-    assert len(starts) == 1
-    c.resume_after_plugin_update()
-    assert len(starts) == 2
-
-
-def test_user_turning_sync_off_during_update_is_not_overridden(owner):
-    c, _window, policy, starts, jobs, watchers, _app = owner
-    found(watchers[-1])
-    c.suspend_for_plugin_update()
-    c.set_enabled(False)
-    jobs.pop(0)()
-    c.resume_after_plugin_update()
-    assert not policy.settings.auto_sync_enabled
-    assert len(starts) == 1
-
-
 def test_no_core_until_game_and_no_duplicate_start(owner):
     c, window, _policy, starts, _jobs, watchers, _app = owner
     assert not starts and len(watchers) == 1
@@ -756,3 +729,70 @@ def test_native_home_waiting_preserves_data_reason_without_login_instructions(ow
     assert '游戏场景' in window.home_sync_detail.text()
     assert '等待登录背包' not in window.home_sync_detail.text()
     assert '登录界面' not in window.home_sync_detail.text()
+    window._inventory_sync_service.state = InventorySyncState(
+        phase="waiting", capturing=False, capture_source="native", message="组件正在重试读取。",
+    )
+    c.render()
+    assert "组件正在重试读取" in window.home_sync_detail.text()
+
+
+
+def test_dps_yields_only_automatic_native_and_resumes_without_changing_preferences(owner, monkeypatch):
+    from tests.native_session.test_native_game_session import make_session
+
+    c, window, policy, starts, jobs, _, _app = owner
+    session, clients = make_session()
+    peer = set()
+    monkeypatch.setattr("src.services.native_session.handoff.dps_battle_requested", peer.__contains__)
+    session._game_pid = lambda: 42
+    c._handoff = session.yield_to_dps
+    policy.select_mode("medium", risk_confirmed=True)
+    c.refresh()
+    probe = WorkModeProbe(game_running=True, core_available=True,
+                          native_inventory=NativeFeatureProbe(handshake=True))
+    c.observe_probe(probe)
+    session.inspect()
+    clients[0].hello_result["capabilities"].append("native_inventory_dto_v1")
+    lease = session.inventory_client(automatic=True)
+    service = window._inventory_sync_service
+    peer.add(41)
+    c.refresh()
+    assert not service.requested
+    peer.add(42)
+    lease._write_outcome_unknown = True
+    c.refresh()
+    assert not service.requested and not jobs
+    lease._write_outcome_unknown = False
+    c.refresh()
+    assert service.requested and not clients[0].closed
+    lease.close()
+    jobs.pop(0)()
+    while jobs:
+        jobs.pop(0)()
+    c.refresh()
+    assert clients[0].closed and policy.settings.auto_sync_enabled and len(starts) == 1
+    peer.clear()
+    c.refresh()
+    c.refresh()
+    assert len(starts) == 2
+    session.close()
+
+
+def test_dps_release_respects_disabled_auto_sync(owner):
+    c, window, policy, starts, jobs, _, _app = owner
+    policy.select_mode("medium", risk_confirmed=True)
+    waiting = [False]
+    c._handoff = lambda _submit: waiting[0]
+    c.refresh()
+    probe = WorkModeProbe(game_running=True, core_available=True,
+                          native_inventory=NativeFeatureProbe(handshake=True))
+    c.observe_probe(probe)
+    assert len(starts) == 1
+    waiting[0] = True
+    c.refresh()
+    jobs.pop()()
+    c.set_enabled(False)
+    waiting[0] = False
+    c.observe_probe(probe)
+    assert not policy.settings.auto_sync_enabled and len(starts) == 1
+    assert window._inventory_sync_service is None

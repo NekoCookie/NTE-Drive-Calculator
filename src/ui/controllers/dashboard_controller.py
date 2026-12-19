@@ -120,6 +120,7 @@ class DashboardController(QObject):
             started = perf_counter()
             model = DashboardService(
                 identity.user_database_path, static_database_path=identity.static_database_path,
+                include_details=False,
             ).load()
             log_perf(logger, "home.summary_read", elapsed_ms=(perf_counter() - started) * 1000)
             return model

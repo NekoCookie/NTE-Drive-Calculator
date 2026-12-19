@@ -132,7 +132,7 @@ def run_warehouse_trial(
         set_matching_suits(settings, 1036, default_id, values)
         cross.append({"character_id": 1036, "suit_id": "Suit6", "source": "user_confirmed_trial"})
     progress("准备全角色合法套装与蓝图")
-    context = timed_call(timings, "recommendation.matching", build_equipment_match_context,orchestrator, settings, cancel_check=cancelled, batch_defaults=True)
+    context = timed_call(timings, "recommendation.matching", build_equipment_match_context,orchestrator, settings, cancel_check=cancelled)
     scorer = prepared_scorer or ScoringEngine(
         config_dir,
         static_database_path=static_database,
@@ -293,7 +293,7 @@ def run_warehouse_trial(
     loss = [f"{row['scope']}:{row['role']}" for row in loss_check['losses']]
     ablation = {r["uid"]: r["decision"] for r in without_future["rows"]}
     assets = GameUiAssetCatalog(asset_root or static_database.parent / 'game_ui')
-    with StaticGameDataDao(static_database) as static:
+    with StaticGameDataDao(static_database, reuse_connection=False) as static:
         projected_display = project_equipment_items_to_max_level(originals, static, include_projection_evidence=True)
     display_by_uid = {(r['uid_slot'], r['uid_serial']): r for r in projected_display}
     grade_keys = list(dict.fromkeys((fact.score(role), fact.area) for fact in facts for role in fact.eligible_roles))

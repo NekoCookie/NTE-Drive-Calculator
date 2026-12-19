@@ -6,3 +6,5 @@ profile_normalization/stat_reconstruction 处理来源及面板；counterfactual
 quantification/awakening_gaps/weave_counterfactual/vital_support 保留离线固定轴差分。
 offline_analysis/timeline_projection 仍明确 DEPRECATED，正式页面只经 analysis.native_page。
 """
+
+FORMULA_MODEL_VERSION = "battle-counterfactual-v26"

@@ -173,7 +173,6 @@ class BattleReportController(
         )
         self._state_received.connect(self._apply_state)
         self._capture_hotkey_received.connect(self._handle_capture_hotkey)
-        self._restore_last_history()
 
     def _request_axis_allocation(self):
         if self._axis_allocation_requested is None:
@@ -193,7 +192,9 @@ class BattleReportController(
         self._axis_allocation_requested(request)
 
     def build_page(self) -> QWidget:
-        self._restore_last_history()
+        # 快捷轮盘可能在首次打开战报前已开始采集，不用旧摘要覆盖本次结果。
+        if self._latest_state is EMPTY_BATTLE_CAPTURE_STATE:
+            self._restore_last_history()
         return self._page
 
     def set_work_mode_presentation(self) -> None:
@@ -280,7 +281,8 @@ class BattleReportController(
         self._frozen_account_id = None
         self._frozen_generation = None
         self._resume_inventory = False
-        self._restore_last_history()
+        if self._page.isVisible():
+            self._restore_last_history()
 
     def _apply_state(self, token: int, state: object) -> None:
         if token != self._operation_token or not isinstance(state, BattleCaptureState):

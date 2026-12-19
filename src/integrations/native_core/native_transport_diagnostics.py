@@ -1,5 +1,6 @@
 # 仅记录原生通信结构、耗时与固定错误码，不保留响应正文。
 import json
+import subprocess
 from time import monotonic
 
 from src.observability import OperationContext, log_event
@@ -15,6 +16,27 @@ def archive_failed(_event=None):
 def archive_unavailable():
     from src.utils.logger import logger
     logger.warning("当前 Core 不支持 DLL 原始快照排错保存，本次不保存排错数据；正常采集与同步继续。如需排错文件，请更新随附组件。")
+
+
+def read_stderr(process, recent, handler, executable_sha256, expected_exit):
+    """排空本次进程的错误流。单独关闭 stderr 不能证明进程退出。"""
+    for line in process.stderr:
+        message = line.rstrip("\r\n")
+        if not message:
+            continue
+        recent.append(message)
+        output_diagnostic(message, executable_sha256=executable_sha256, core_pid=process.pid)
+        if handler is not None:
+            try:
+                handler(message)
+            except Exception:
+                pass
+    try:
+        exit_code = process.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        return
+    if not expected_exit.is_set():
+        unexpected_exit(exit_code, recent, executable_sha256=executable_sha256, core_pid=process.pid)
 
 
 def unexpected_exit(exit_code, stderr_lines, *, executable_sha256, core_pid=None):

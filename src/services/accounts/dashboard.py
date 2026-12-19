@@ -18,12 +18,14 @@ class DashboardService:
         user_database_path: str | Path,
         *,
         static_database_path: str | Path | None = None,
+        include_details: bool = True,
     ) -> None:
         self.user_database_path = Path(user_database_path)
         self.static_database_path = static_database_path
+        self.include_details = include_details
 
     def load(self) -> dict[str, Any]:
-        """在同一账号只读事务内取摘要与背包差异；角色计数按正式逻辑身份合并，静态 DAO 独立收尾。"""
+        """首页只读展示字段，完整查询还包含同一事务内的背包差异和静态库统计。"""
         with UserDataDao(self.user_database_path) as user_dao, user_dao.read_consistent_state():
             user_summary = user_dao.summary()
             inventory = user_summary["inventory"]
@@ -34,7 +36,7 @@ class DashboardService:
                 and row["last_seen_snapshot_id"] == snapshot_id
             }
             observed_profiles = user_dao.list_native_character_profile_observations()
-            snapshots = user_dao.list_inventory_snapshots()
+            snapshots = user_dao.list_inventory_snapshots() if self.include_details else []
             recent_change = None
             if len(snapshots) >= 2:
                 recent_change = user_dao.inventory_snapshot_diff(
@@ -43,7 +45,7 @@ class DashboardService:
                 )
 
         with StaticGameDataDao(self.static_database_path) as static_dao:
-            static_summary = static_dao.summary()
+            static_summary = static_dao.summary() if self.include_details else None
             roles = static_dao.list_role_template_characters()
             logical_keys = {row["character_id"]: row["logical_character_key"] or f"character:{row['character_id']}"
                             for row in static_dao.list_characters()}
@@ -52,14 +54,15 @@ class DashboardService:
             profile_keys = {logical_keys.get(row["character_id"]) for row in observed_profiles
                             if row["character_level"] is not None and row["breakthrough_stage"] is not None} & catalog_keys
 
-        return {
+        model = {
             "account": user_summary["profile"],
             "sync_settings": user_summary["sync_settings"],
             "inventory": user_summary["inventory"],
             "snapshot_count": int(user_summary["snapshot_count"]),
             "loadout_plan_count": int(user_summary["loadout_plan_count"]),
-            "static": static_summary,
             "characters": {"catalog_count": len(catalog_keys), "synced_count": len(synced_keys),
                            "profile_count": len(profile_keys)},
-            "recent_change": recent_change,
         }
+        if self.include_details:
+            model.update(static=static_summary, recent_change=recent_change)
+        return model

@@ -67,17 +67,29 @@ class EquipmentApplyJobDaoMixin(UserDataDaoMixinHost):
     def list_observed_character_ids(self) -> list[int]:
         """Return actual character IDs ordered by their latest account evidence."""
 
+        # 用两个覆盖索引筛出每个角色的最新记录，避免随机读取历次快照的大 JSON 行。
+        # SQLite 单个 MAX 会选取同一行的 rid。若该行未装备（含并列），回查该角色全部证据。
         rows = self._rows(
             """
-            SELECT equipped_character_id AS character_id,
-                   MAX(snapshot_id) AS last_seen_snapshot_id
-            FROM inventory_item
-            WHERE equipped = 1 AND equipped_character_id IS NOT NULL
-            GROUP BY equipped_character_id
+            WITH identified AS MATERIALIZED (
+                SELECT rowid AS rid, equipped_character_id AS cid
+                FROM inventory_item WHERE equipped_character_id IS NOT NULL
+            ), latest AS MATERIALIZED (
+                SELECT cid, i.rowid AS rid, MAX(i.snapshot_id) AS sid
+                FROM inventory_item AS i INDEXED BY idx_inventory_item_kind
+                CROSS JOIN identified ON identified.rid = i.rowid
+                GROUP BY cid
+            )
+            SELECT latest.cid AS character_id,
+                   CASE WHEN item.equipped = 1 THEN latest.sid ELSE (
+                       SELECT MAX(snapshot_id) FROM inventory_item
+                       WHERE equipped_character_id = latest.cid AND equipped = 1
+                   ) END AS last_seen_snapshot_id
+            FROM latest JOIN inventory_item AS item ON item.rowid = latest.rid
             ORDER BY last_seen_snapshot_id DESC, character_id
             """
         )
-        result = [int(row["character_id"]) for row in rows]
+        result = [int(row["character_id"]) for row in rows if row["last_seen_snapshot_id"] is not None]
         for row in self._rows(
             """
             SELECT character_id, MAX(updated_at_utc) AS last_seen_at

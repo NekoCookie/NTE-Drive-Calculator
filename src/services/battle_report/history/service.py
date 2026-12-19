@@ -14,9 +14,6 @@ from src.services.battle_report.buffs.projection_memo import BattleBuffProjectio
 from src.domain.battle_report.analysis.snapshot import BattleAnalysisSnapshot
 from src.domain.battle_report.history.records import BattleRetentionMutation
 from src.domain.battle_report.build.inputs import has_graduation_assumption
-from src.services.battle_report.build.offline_analysis import (
-    BattleCounterfactualAnalysisService,
-)
 from src.services.battle_report.history.inputs import BattleReportAnalysisInputs
 from src.services.battle_report.history.projection import (
     analysis_scope_range,
@@ -292,6 +289,7 @@ class BattleReportHistoryService(
                 else ("" if inferred_encounter is None else inferred_encounter.environment_ref)
             ),
         ) if include_buff_inference else None
+        from src.services.battle_report.build.offline_analysis import BattleCounterfactualAnalysisService
         _analyze = partial(BattleCounterfactualAnalysisService.analyze,
             compute_backend=available_battle_compute(self._direct_formula_backend),
             checkpoint=lambda: report_battle_analysis_progress(

@@ -41,7 +41,7 @@ class WorkModeRuntimeTests(unittest.TestCase):
             application_root=self.root, config_dir=self.root / "config", game_running=self.process,
         )
         self.bundle_value = SimpleNamespace(ready=True, roles={}, issues=(), layout="native-capture-v1", native_capabilities=frozenset())
-        self.deployed_value = SimpleNamespace(files_compatible=False, files={})
+        self.deployed_value = SimpleNamespace(game_directory=self.game.parent, files_compatible=False, files={})
         self.bundle = self.stub("inspect_game_component_bundle", return_value=self.bundle_value)
         self.deployed = self.stub("inspect_deployed_native_plugin", return_value=self.deployed_value)
         self.stub("resolve_nte_core_executable", return_value=self.game)
@@ -110,6 +110,83 @@ class WorkModeRuntimeTests(unittest.TestCase):
             # 正常非预检观察仍读取会话；不把预检收口变成全面禁用连接。
             self.runtime.tick()
             self.native.inspect.assert_called_once_with(refresh=False, check_equipment=False)
+
+    def test_matching_shared_files_wait_for_update_intent_without_opening_a_connection(self):
+        from src.services.work_modes.sync_preflight import decide_sync_enable
+
+        self.enable_auto()
+        self.policy.set_cleanup_pending(False)
+        self.process.return_value = True
+        self.deployed_value.files_compatible = True
+        pipe = self.stub("native_capture_game_pid", return_value=123)
+        self.native.inspect = MagicMock(return_value={"hello": {}, "status": {}, "domains": {}})
+        self.native.battle_active = True
+        self.assertTrue(self.runtime.tick(preview=True).native_load.files)
+        previous_inspections = self.deployed.call_count
+
+        backup = self.root / ".nte-deploy-backup-fixture"
+        backup.mkdir()
+        for intent in (self.root / ".nte-shared-switch", backup / "cold-update.json"):
+            with self.subTest(intent=intent.name):
+                intent.write_bytes(b"inert unfinished operation")
+                try:
+                    for preview in (True, False):
+                        probe = self.runtime.tick(preview=preview, allow_connect=True)
+                        self.assertEqual(probe.component_update_state, CheckState.WAITING)
+                        self.assertIsNone(probe.native_load.files)
+                        self.assertTrue(probe.component_switch_pending)
+                        decision = decide_sync_enable(
+                            self.policy.settings, self.policy.deployment_record, probe,
+                        )
+                        self.assertFalse(decision.ready)
+                        self.assertIsNone(decision.action_label)
+                        self.assertEqual(decision.detail, probe.component_update_detail)
+                    self.assertEqual(intent.read_bytes(), b"inert unfinished operation")
+                finally:
+                    intent.unlink()
+        pipe.assert_not_called()
+        self.deploy.assert_not_called()
+        self.native.inspect.assert_not_called()
+        self.native.close.assert_not_called()
+        self.assertEqual(self.deployed.call_count, previous_inspections)
+
+        ready = self.runtime.tick(allow_connect=True)
+        self.assertTrue(ready.native_load.files)
+        self.assertFalse(ready.component_switch_pending)
+        self.assertGreater(self.deployed.call_count, previous_inspections)
+        self.native.inspect.assert_called_once_with(refresh=True, check_equipment=True)
+
+    def test_game_proxy_intent_does_not_block_independent_loader_files(self):
+        self.enable_auto()
+        self.policy.set_cleanup_pending(False)
+        self.policy.update_deployment({"loading_method": "loader"})
+        self.process.return_value = True
+        (self.root / ".nte-shared-switch").write_bytes(b"inert unfinished operation")
+        self.runtime._loader_files = True
+        with patch.object(self.runtime, "_inspect_component_files"):
+            probe = self.runtime.tick(preview=True)
+        self.assertTrue(probe.native_load.files)
+        self.assertFalse(probe.component_switch_pending)
+
+    def test_switch_started_during_file_inspection_never_publishes_ready(self):
+        self.enable_auto()
+        self.policy.set_cleanup_pending(False)
+        self.process.return_value = True
+        self.deployed_value.files_compatible = True
+        pipe = self.stub("native_capture_game_pid", return_value=123)
+        intent = self.root / ".nte-shared-switch"
+        self.native.inspect = MagicMock(return_value={"hello": {}, "status": {}, "domains": {}})
+
+        def inspect(*_args, **_kwargs):
+            intent.write_bytes(b"inert switch started during file observation")
+            return self.deployed_value
+
+        self.deployed.side_effect = inspect
+        probe = self.runtime.tick(allow_connect=True)
+        assert probe.component_switch_pending and probe.native_load.files is None
+        pipe.assert_not_called()
+        self.deploy.assert_not_called()
+        self.native.inspect.assert_not_called()
 
     def test_inspection_failure_preserves_shared_reason_and_unknown_handshake(self):
         from src.integrations.native_core.nte_core_protocol import NteCoreTimeoutError
@@ -593,15 +670,18 @@ class WorkModeRuntimeTests(unittest.TestCase):
         self.runtime._automatic_deploy(True)
         self.deploy.assert_not_called()
 
-    def test_automatic_management_replaces_fixed_names_without_prior_hash_registration(self):
+    def test_automatic_management_preserves_unknown_file_but_can_upgrade_reviewed_predecessor(self):
         self.enable_auto()
         self.deploy.return_value = self.deployment()
-        self.deployed_value.files = {
-            "d3d12.dll": SimpleNamespace(present=True, sha256="b" * 64,
-                matches_bundle=False, matches_record=False, matches_predecessor=False),
-            "NTE_Capture.dll": SimpleNamespace(present=False, sha256=None,
-                matches_bundle=False, matches_record=False, matches_predecessor=False),
-        }
+        unmatched = dict(matches_bundle=False, matches_record=False, matches_predecessor=False)
+        proxy = SimpleNamespace(present=True, sha256="b" * 64, **unmatched)
+        missing = SimpleNamespace(present=False, sha256=None, **unmatched)
+        self.deployed_value.files = {"d3d12.dll": proxy, "NTE_Capture.dll": missing}
+        self.runtime._automatic_deploy(False)
+        self.deploy.assert_not_called()
+        self.assertIn("不会覆盖", self.runtime.cleanup_detail)
+        proxy.matches_predecessor = True
+        self.clock.return_value += 15  # 未核验时的检查也占用一次后台重试间隔。
         self.runtime._automatic_deploy(False)
         self.deploy.assert_called_once()
         self.assertEqual({"d3d12.dll": "b" * 64, "NTE_Capture.dll": None},
@@ -718,47 +798,3 @@ class WorkModeRuntimeTests(unittest.TestCase):
             self.runtime.tick()
         self.native.inspect.assert_called_once_with(refresh=False, check_equipment=False)
         self.deploy.assert_not_called()
-
-
-class UnconfirmedProcessStateGuardTests(unittest.TestCase):
-    def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.game = self.root / "HTGame.exe"
-        self.game.write_bytes(b"game")
-        self.policy = WorkModeService(self.root / "work-mode.json")
-        self.policy.set_game_executable(str(self.game))
-        self.policy.set_cleanup_pending(False)
-        self.process = MagicMock(return_value=None)
-        self.runtime = WorkModeRuntime(
-            policy=self.policy,
-            native_session=SimpleNamespace(battle_active=False, close=MagicMock()),
-            loader=SimpleNamespace(
-                snapshot=MagicMock(return_value=SimpleNamespace(phase="stopped")),
-                start_loader=MagicMock(),
-            ),
-            application_root=self.root, config_dir=self.root / "config",
-            game_running=self.process,
-        )
-        self.runtime._bundle = SimpleNamespace(ready=True, issues=(), native_capabilities=frozenset())
-        self.runtime._native_deployed = SimpleNamespace(files_compatible=False, files={})
-
-
-    def test_automatic_deploy_waits_without_a_confirmed_exit(self) -> None:
-        for running, expected in ((None, "未能确认"), (True, "游戏运行中")):
-            with self.subTest(running=running):
-                with patch("src.services.work_modes.runtime.deploy_native_plugin") as deploy:
-                    self.runtime._automatic_native_deploy(running)
-                deploy.assert_not_called()
-                self.assertIn(expected, self.runtime.cleanup_detail)
-                self.assertEqual("", self.runtime._auto_error)
-
-    def test_automatic_loader_waits_without_a_confirmed_exit(self) -> None:
-        self.runtime.start_native_loader = MagicMock()
-        self.runtime._automatic_native_loader(None)
-        self.runtime.start_native_loader.assert_not_called()
-        self.runtime._automatic_native_loader(True)
-        self.runtime.start_native_loader.assert_not_called()
-        self.runtime._automatic_native_loader(False)
-        self.runtime.start_native_loader.assert_called_once_with(automatic=True)

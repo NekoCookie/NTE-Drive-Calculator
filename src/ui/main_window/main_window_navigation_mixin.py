@@ -22,6 +22,23 @@ from src.features.official_role.page import (
 from src.features.inventory.equipment.display.display_view import build_equipment_mode_switch
 from src.ui.main_window.navigation import NAV_ITEMS, nav_index_map, nav_item_by_key
 
+class _DeferredPage(QWidget):
+    """保留固定导航位置，首次进入才创建页面，构建失败可再次进入。"""
+
+    def __init__(self, factory):
+        super().__init__()
+        self._factory = factory
+        QVBoxLayout(self).setContentsMargins(0, 0, 0, 0)
+
+    def ensure_built(self):
+        if self._factory is None:
+            return False
+        page = self._factory()
+        self.layout().addWidget(page)
+        self._factory = None
+        return True
+
+
 class MainWindowNavigationMixin:
     def _build_ui(self):
         _ui_text = resolve_text_catalog(getattr(self, 'text_catalog', None)).render
@@ -156,7 +173,7 @@ class MainWindowNavigationMixin:
             if item.key == "identify":
                 page = self.identification_controller.build_page()
             elif item.key == "battle_report":
-                page = self.battle_report_controller.build_page()
+                page = _DeferredPage(self.battle_report_controller.build_page)
             elif item.key == "execute":
                 page = self.scanning_controller.build_page()
             elif item.key == "blueprint":
@@ -164,11 +181,11 @@ class MainWindowNavigationMixin:
             elif item.key == "config":
                 page = self.basic_weight_page
             elif item.key == "my_role":
-                page = build_official_role_page(self)
+                page = _DeferredPage(lambda: build_official_role_page(self))
             elif item.key == "teams":
                 page = self.team_controller.page
             elif item.key == "static_catalog":
-                page = self.static_catalog_page.build()
+                page = _DeferredPage(self.static_catalog_page.build)
             else:
                 page = getattr(self, item.page_builder)()
             self.stack.addWidget(page)
@@ -218,6 +235,10 @@ class MainWindowNavigationMixin:
         current = self._nav_key_for_index(self.stack.currentIndex())
         if defer_page_transition(self, lambda: self._go(page), pages=(current,) if current != item.key else ()):
             return
+        first_open = False
+        if item.key in {"battle_report", "my_role", "static_catalog"}:
+            target = self.stack.widget(indexes[item.key])
+            first_open = isinstance(target, _DeferredPage) and target.ensure_built()
         if current != item.key:
             if current == "my_role":
                 deactivate_official_role_page(self)
@@ -242,7 +263,9 @@ class MainWindowNavigationMixin:
         button = self._nav_buttons.get(selected_key or "")
         if button is not None:
             button.setChecked(True)
-        self._refresh_navigation_item(item)
+        # 这三个页面的 build 已包含首次刷新。
+        if not first_open:
+            self._refresh_navigation_item(item)
 
     def _refresh_navigation_item(self, item) -> None:
         """Refresh one built page through its public feature boundary."""
@@ -250,6 +273,9 @@ class MainWindowNavigationMixin:
         if item.key in {"equipment", "identify", "warehouse"} and not getattr(self, "_allocation_catalog_ready", True):
             self._refresh_execute()
             return  # Completion refreshes only the still-visible dependent page.
+        if item.key == "battle_report":
+            self.battle_report_controller.build_page()
+            return
         if not item.refresh_method:
             return
         if item.key == "identify":

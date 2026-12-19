@@ -1,7 +1,6 @@
 # 将同修订读取去重与库存租约放在同一所有权模块，未知写入保留占用且不重发。
 from __future__ import annotations
 from time import monotonic
-from src.domain.localization.catalog import localized_text
 from src.integrations.native_core.nte_core_protocol import NteCoreProtocolError
 from src.integrations.native_core.snapshots.native_inventory_snapshot import NativeSnapshotPending
 from copy import deepcopy
@@ -60,6 +59,7 @@ class NativeSnapshotChanges:
         self._seen = {}
         self._accepted = {}
         self._retry = {}
+        self._inventory_not_ready = None
 
     def needs_refresh(self, status, domain):
         key, now = snapshot_change_key(status, domain), self._clock()
@@ -93,6 +93,22 @@ class NativeSnapshotChanges:
         self._retry[domain] = key, attempt, now + seconds
         return seconds
 
+    def note_inventory_wait(self, status, error):
+        key = snapshot_change_key(status, "inventory")
+        if (isinstance(error, NteCoreRpcError) and error.message == "not_ready"
+                and not error.domain_code):
+            self._inventory_not_ready = key
+        else:
+            self._inventory_not_ready = None
+
+    def inventory_hint(self, status):
+        retry = self._retry.get("inventory")
+        if (status is not None and retry and retry[1] >= 5
+                and self._inventory_not_ready == retry[0] == snapshot_change_key(status, "inventory")):
+            return ("已连接采集组件，多次读取仍未就绪，正在自动重试。"
+                    "若已进入游戏场景，请在设置中运行环境检测。已保存背包保持不变。")
+        return ""
+
     def is_current(self, status, domain):
         accepted = self._accepted.get(domain)
         return (accepted is not None and snapshot_change_key(status, domain) == accepted[0]
@@ -103,7 +119,8 @@ class NativeSnapshotChanges:
 class NativeInventoryLease:
     native_capture = True
 
-    def __init__(self, owner, client):
+    def __init__(self, owner, client, *, automatic=False):
+        self.automatic = automatic
         self._owner, self._client = owner, client
         self._stopped = Event()
         self._released = False
@@ -123,12 +140,6 @@ class NativeInventoryLease:
     @property
     def maintenance_blocked(self):
         return self._equipment_context is not None or self._write_outcome_unknown
-
-    @property
-    def maintenance_description(self):
-        if self._write_outcome_unknown:
-            return localized_text(None, 'auto.services.native_session.inventory.maintenance_description.f952fd7cb', '{write_operation}的执行结果未确认，请先核对游戏中的实际状态；本次不更新插件，也不重发操作。', write_operation=f'{self._write_operation}')
-        return localized_text(None, 'auto.services.native_session.inventory.maintenance_description.fdf862b04', '{write_operation}正在执行或等待结果确认，请等待该功能结束，再更新插件。', write_operation=f'{self._write_operation}')
 
     @property
     def snapshot_ready(self):
@@ -196,17 +207,20 @@ class NativeInventoryLease:
         self._snapshot_ready = False
         if not self._started:
             return {"capture_status": "idle", "native_snapshot_ready": False}
+        status = None
         try:
             status = self._change_status()
             snapshot = self._refresh_domain("inventory", status)
         except NativeSnapshotPending as error:
             return {"capture_status": "running", "native_snapshot_ready": False, "message": str(error)}
         except NteCoreRpcError as error:
+            if error.domain_code in {"NATIVE_MAPPING_UNSUPPORTED", "NATIVE_CAPABILITY_MISSING"}:
+                raise
             if (error.domain_code == "NATIVE_SNAPSHOT_INCOMPLETE"
                     or error.message in {"not_ready", "source_changed", "snapshot_not_found", "disabled"}
                     or (error.code == -32001 and error.message == "control_timeout")):
                 return {"capture_status": "running", "native_snapshot_ready": False,
-                        "message": ("本次背包读取超时，等待游戏就绪后自动重试；已保存背包保持不变。"
+                        "message": self._changes.inventory_hint(status) or ("本次背包读取超时，等待游戏就绪后自动重试；已保存背包保持不变。"
                                     if error.message == "control_timeout" else
                                     "读取期间背包有变化，正在自动重读；已保存背包保持不变。"
                                     if error.message == "source_changed" else
@@ -260,7 +274,8 @@ class NativeInventoryLease:
         return {"capture_status": "running", "native_snapshot_ready": self.snapshot_ready,
                 "native_change_pending": (not self.snapshot_ready and current is not None
                                           and bool(domain_status(current, "inventory").get("domainKey"))),
-                "message": "背包已同步，正在后台监听变化。" if self.snapshot_ready else "正在等待装备变化稳定。",
+                "message": "背包已同步，正在后台监听变化。" if self.snapshot_ready else (
+                    self._changes.inventory_hint(current) or "正在等待装备变化稳定。"),
                 **({"native_character_snapshot": character} if character is not None else {}),
                 **({"native_all_item_snapshot": all_items} if all_items is not None else {}),
                 **({"native_all_item_error": all_items_error} if all_items_error else {}),
@@ -332,6 +347,8 @@ class NativeInventoryLease:
             snapshot = self._owner._read_projection(self._client, domain, self._check)
         except (NativeSnapshotPending, NteCoreRpcError) as error:
             if status is not None and (isinstance(error, NativeSnapshotPending) or self._pending_error(error)):
+                if domain == "inventory":
+                    self._changes.note_inventory_wait(status, error)
                 delay = self._changes.defer(status, domain)
                 log_event("DEBUG", "native_sync.retry_deferred", "同一修订读取未完成，降低重试频率",
                           OperationContext.create("native_sync"), domain=domain, retry_after_seconds=delay,

@@ -100,6 +100,8 @@ class WorkModeProbe:
     analysis_available: bool | None = None
     component_update_state: CheckState | None = None
     component_update_detail: str = ""
+    component_switch_pending: bool = False
+    component_deployment_conflict: bool = False
     game_path_valid: bool | None = None
     game_running: bool | None = False
     launcher_running: bool | None = None
@@ -122,6 +124,7 @@ class WorkModeProbe:
     cleanup_state: CheckState | None = None
     native_diagnostic: str = ""
     native_diagnostic_state: CheckState | None = None
+    live_loader: bool = False  # 仅本次观察的外部宿主文件，不是本机部署或连接凭据。
 
 
 @dataclass(frozen=True)

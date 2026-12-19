@@ -2,12 +2,16 @@
 
 事件名使用稳定英文点分格式，中文说明只用于阅读。日志记录业务阶段和安全摘要，不作为数据库事实源。
 
+`application.startup_timing` 在主窗口构建完成时记录入口模块导入、运行环境准备、Qt 初始化和窗口构建耗时（毫秒）。首页、角色、计算目录等异步读取另计，重叠阶段不能相加。
+
 GUI 入口在账号初始化和后台线程启动前关闭控制台日志输出，避免 Windows 控制台选择模式或阻塞管道暂停业务线程。账号常驻文件日志、用户开启的详细日志及界面日志仍按各自生命周期运行；命令行工具保留控制台输出。
 
 `inventory_sync.stopped` 记录 `stop_stage` 与受控 `stop_reason`：显式停止请求、账号上下文变化、权限撤销、战报让出、维护、明确连接中断、原生会话取消或其他操作取消。`connection_lost` 同时进入同步展示状态，供有限自动恢复使用；笼统的 `native_session_cancelled` 不授权自动恢复。同步异常退出也记录停止原因，不从异常文本推断恢复资格。
 
 `native_session.inspection_failed` 记录检测异常类型、RPC 数字错误码、白名单原因和 `connection_retained`。`REQUEST_IN_PROGRESS` 等明确可重试状态保留共享连接；协议或传输故障仍收尾。禁止记录完整 RPC 错误数据或任意服务端错误文本。
 原生会话取消仅说明取消来自会话链路，不能据此推断是用户点击、游戏退出或组件故障；不会记录任意取消异常正文。
+
+`quick_wheel.state`：自定义打桩在状态变化时记录阶段、白名单原因码、异常类型、RPC 数字码，以及回复中的就绪和菜单绑定标志。重点对照 `closing → stopped`（或 `stop_unconfirmed`）和下次启动的 `reconnecting → waiting → ready`。区分 `exchange_failed`（会话交换失败）、`training_error`（Training 返回错误）和 `action_failed`（轮盘动作失败）。未识别原因记为 `other`；不记录 owner、注册表、请求或任意错误原文。菜单未展开时未绑定不等同于失去控制权。
 
 ## 公共字段
 
@@ -47,6 +51,7 @@ duration；取消、过期丢弃、待确认和降级使用独立事件，不伪
 | 图纸 | `blueprint.*` | 生成、失败和旧账号结果丢弃 |
 | 仓库 | `warehouse.*` | 固定快照、运行时覆盖、筛选、计划、RPC、待确认和最终状态 |
 | 静态发行读取 | `static_catalog.read_failed` | 只在底层读取失败时记录 pin、哈希、SQLite 打开/事务、绑定、元数据或退出复核阶段，以及有界异常链和 Windows/SQLite 原始错误码；不把通用“占用或读取失败”文案当成真实占用证据，不记录 SQL、业务输入或静态表正文。 |
+| 仓库输入暂存 | `warehouse.staging_failed` | 记录准备、复制、打开或清理阶段、候选类别、应用错误码和底层数字码。不记录目录、异常正文或账号资料；准备失败可以换候选，静态占用或校验失败不切换来源。 |
 | 鉴定 | `identification.*` | 输入来源、热键 owner、识别与展示生命周期 |
 | 极速装配 | `equipment_apply.*` | 槽位预检、下发、完整快照/范围事件确认、重试和摘要；补救用 `command_retry`、`recovery_waiting`、`recovery_resumed`，步骤用 `command_accepted`、`command_failed`、`role_failed`。返回未完成结果记录 `bulk_failed`，不得仅因无异常而记录成功；摘要成功仅表示派发完成。 |
 | 自动装配 | `drive_assembly.*` | 页面阶段、输入后端、动作、停止与可见结果 |

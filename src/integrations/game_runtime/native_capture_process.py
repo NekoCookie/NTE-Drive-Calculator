@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import ctypes
+from functools import cache
 from ctypes import wintypes
 import os
 
@@ -78,6 +80,59 @@ def native_game_pid() -> int | None:
     """Resolve the game without requiring the replaceable capture plugin's pipe."""
     identity = _native_game_identity()
     return identity[0] if identity is not None else None
+
+
+class NativeBattleInUse(RuntimeError):
+    """本场游戏已有工具先取得战报采集权，不是连接错误。"""
+
+
+def reserve_native_battle() -> ExitStack:
+    """与 Toolkit 共同使用同一游戏的存在标记，不等待、不抢占，进程退出自动释放。"""
+    release = ExitStack()
+    pid = native_game_pid()
+    if pid is None:
+        return release  # 未启动游戏的提示沿用原来的连接流程。
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateMutexExW
+    create.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    # 只用对象存在性，不取得线程所有权；申请和收尾可在不同线程执行。
+    ctypes.set_last_error(0)
+    handle = create(None, rf"Local\NTE.BattleCapture.v1.{pid}", 0, 0x00100000)  # SYNCHRONIZE
+    error = ctypes.get_last_error()
+    if not handle:
+        raise ctypes.WinError(error)
+    if error == 183:  # ERROR_ALREADY_EXISTS
+        close(handle)
+        raise NativeBattleInUse()
+    release.callback(close, handle)
+    return release
+
+
+@cache
+def _dps_probe_api():
+    # 轮询只缓存 API；持有互斥量句柄会阻止异常退出后自动恢复。
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    probe = kernel.OpenMutexW
+    probe.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    probe.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    return probe, close
+
+
+def dps_battle_requested(pid: int) -> bool:
+    """只查同一游戏的 DPS 战报请求，不创建对象、不接管互斥锁。"""
+    probe, close = _dps_probe_api()
+    handle = probe(0x00100000, False, rf"Local\NTE.DpsBattle.v1.{pid}")
+    if not handle:
+        return False  # 不可核验的请求不能停止本地业务。
+    close(handle)
+    return True
 
 
 def native_capture_game_pid() -> int | None:

@@ -9,14 +9,15 @@ from src.integrations.performance.preferences import PerformancePreferences
 class PerformanceController(QObject):
     changed = Signal()
 
-    def __init__(self, *, context, policy, read_status, control=None, frames=None, trace_control=None, parent=None):
+    def __init__(self, *, context, policy, read_status, control=None, frames=None, trace_control=None,
+                 trace_supported=None, parent=None):
         super().__init__(parent)
         self.context, self.policy = context, policy
         self.store = PerformancePreferences(context.paths.config_dir / "performance.json")
         self.preferences = self.store.load()
         self.monitor = PerformanceMonitor(read_status, control=control, frames=frames)
         self.trace = PerformanceTrace(trace_control)
-        self._maintenance = False
+        self._trace_supported = trace_supported
         self.monitor.set_linked(self.preferences["linked"])
         self.preference_error = ""
         self._closed = False
@@ -44,7 +45,7 @@ class PerformanceController(QObject):
                                log_dir=self.log_dir, raw=self._raw,
                                allowed=self.policy.allowed("native_load") and not self.policy.settings.paused)
         self.trace.configure((self.context.account.active_account_id, self.context.generation),
-                             self.policy.allowed('native_load') and not self.policy.settings.paused and not self._maintenance,
+                             self.policy.allowed('native_load') and not self.policy.settings.paused,
                              self.log_dir)
         self.changed.emit()
 
@@ -70,7 +71,10 @@ class PerformanceController(QObject):
         self.changed.emit()
 
     def snapshot(self):
-        return {**self.monitor.snapshot(), "preference_error": self.preference_error, 'trace': self.trace.snapshot()}
+        trace = self.trace.snapshot()
+        if self._trace_supported and not trace["running"] and self._trace_supported() is False:
+            trace.update(allowed=False, unsupported=True)
+        return {**self.monitor.snapshot(), "preference_error": self.preference_error, "trace": trace}
 
     def start_trace(self, services):
         self.refresh()
@@ -97,24 +101,6 @@ class PerformanceController(QObject):
     def stop(self):
         self.trace.stop()
         self.monitor.stop()
-        self.changed.emit()
-
-    def suspend_for_plugin_update(self):
-        self._maintenance = True
-        self.trace.configure((self.context.account.active_account_id, self.context.generation), False, self.log_dir)
-        self.monitor.set_maintenance(True)
-        self.changed.emit()
-
-    def wait_plugin_update_idle(self, timeout=5):
-        return self.trace.wait(timeout) and self.monitor.wait_maintenance_idle(timeout)
-
-    def resume_after_plugin_update(self, *, restore=True):
-        self._maintenance = False
-        if restore:
-            self.refresh()
-        else:
-            self.monitor.stop()
-        self.monitor.set_maintenance(False)
         self.changed.emit()
 
     def close(self):

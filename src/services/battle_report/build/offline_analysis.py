@@ -100,7 +100,7 @@ from src.services.battle_report.characters.linko_buffs import (
 )
 
 
-FORMULA_MODEL_VERSION = "battle-counterfactual-v26"
+from src.services.battle_report.build import FORMULA_MODEL_VERSION
 
 def _text(value: Any, fallback: str = "") -> str:
     normalized = str(value or "").strip()

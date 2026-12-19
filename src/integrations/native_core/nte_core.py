@@ -23,15 +23,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 from src.integrations.native_core.nte_core_events import CoalescingEventQueue as _CoalescingEventQueue
-from src.integrations.native_core.nte_core_battle_client import NteCoreBattleQueryMixin
+from src.integrations.native_core.nte_core_battle_client import (
+    query_battle_axis as _query_battle_axis,
+    query_battle_record as _query_battle_record,
+)
 from src.integrations.game_runtime.native_capture_process import native_capture_game_pid
 from src.integrations.native_core.nte_core_protocol import (
-    JsonObject,
-    MODS_PLUGIN_BUSY_CODES,
-    MODS_PLUGIN_UNAVAILABLE_CODES,
-    NteCoreError,
-    NteCoreNotFoundError,
-    NteCoreProcessError,
+    JsonObject, MODS_PLUGIN_BUSY_CODES, MODS_PLUGIN_UNAVAILABLE_CODES,
+    NteCoreError, NteCoreNotFoundError, NteCoreProcessError,
     NteCoreProtocolError,
     NteCoreRequestContext,
     NteCoreRpcError,
@@ -140,7 +139,7 @@ def resolve_nte_core_executable(executable: str | os.PathLike[str] | None = None
     )
 
 
-class NteCoreClient(NteCoreBattleQueryMixin):
+class NteCoreClient:
     """管理 Core 进程与原始 DTO；匹配事件在专用回调线程接管，未匹配事件进入事件队列。
     所属组件退出时调用方必须关闭客户端。"""
 
@@ -157,6 +156,7 @@ class NteCoreClient(NteCoreBattleQueryMixin):
         cwd: str | os.PathLike[str] | None = None,
         stderr_handler: StderrHandler | None = None,
         required_source: Literal["native", "packet"] = "packet",
+        bundle_capabilities: frozenset[str] = frozenset(),
     ) -> None:
         if executable is not None and command is not None:
             raise ValueError("executable and command are mutually exclusive")
@@ -178,6 +178,8 @@ class NteCoreClient(NteCoreBattleQueryMixin):
             raise ValueError("required_source must be native or packet")
         self.native_capture = False
         self.required_source = required_source
+        self.bundle_capabilities = bundle_capabilities
+        self.native_target_pid: int | None = None
 
         self._process: subprocess.Popen[str] | None = None
         self._request_ids = itertools.count(1)
@@ -215,6 +217,7 @@ class NteCoreClient(NteCoreBattleQueryMixin):
         if base is None:
             base = [str(resolve_nte_core_executable(self._explicit_executable))]
         game_pid = native_capture_game_pid() if self.required_source == "native" else None
+        self.native_target_pid = game_pid
         self.native_capture = game_pid is not None
         return core_serve_command(base, game_pid=game_pid, required_source=self.required_source,
                                   data_dir=self.data_dir, log_level=self.log_level)
@@ -340,27 +343,9 @@ class NteCoreClient(NteCoreBattleQueryMixin):
 
     def _read_stderr(self) -> None:
         assert self._process is not None and self._process.stderr is not None
-        for line in self._process.stderr:
-            message = line.rstrip("\r\n")
-            if not message:
-                continue
-            self._recent_stderr.append(message)
-            from src.integrations.native_core.native_transport_diagnostics import output_diagnostic
-            output_diagnostic(message, executable_sha256=self.executable_sha256, core_pid=self._process.pid)
-            if self.stderr_handler is not None:
-                try:
-                    self.stderr_handler(message)
-                except Exception:
-                    pass
-
-        try:
-            exit_code = self._process.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            return  # 单独关闭 stderr 不证明进程已退出。
-        if not self._expected_exit.is_set():
-            from src.integrations.native_core.native_transport_diagnostics import unexpected_exit
-            unexpected_exit(exit_code, self._recent_stderr, executable_sha256=self.executable_sha256,
-                            core_pid=self._process.pid)
+        from src.integrations.native_core.native_transport_diagnostics import read_stderr
+        read_stderr(self._process, self._recent_stderr, self.stderr_handler,
+                    self.executable_sha256, self._expected_exit)
 
     def _dispatch_events(self) -> None:
         while True:
@@ -791,6 +776,16 @@ class NteCoreClient(NteCoreBattleQueryMixin):
         if self.is_running:
             self._process.terminate()
         self._finish_process()
+
+    def get_battle_record(
+        self, *, battle_record_id: str | None = None, subtract_time_stop: bool = True,
+    ) -> JsonObject | None:
+        return _query_battle_record(self.call, battle_record_id=battle_record_id, subtract_time_stop=subtract_time_stop)
+
+    def get_battle_axis(
+        self, *, battle_record_id: str, cursor: str | None = None, limit: int = 500,
+    ) -> JsonObject | None:
+        return _query_battle_axis(self.call, battle_record_id=battle_record_id, cursor=cursor, limit=limit)
 
     def __enter__(self) -> NteCoreClient:
         return self.start()

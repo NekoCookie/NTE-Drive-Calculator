@@ -1,11 +1,16 @@
 # PySide6 主窗口入口和功能模块挂载。
 """组合桌面窗口及功能 owner；数据准备只在显式启动时执行。"""
+from time import perf_counter
+
+_IMPORT_STARTED = perf_counter()
+
 from src.ui.common.enum_text import ui_enum_text
 from src.ui.common.text_catalog import plain_tooltip, resolve_text_catalog
 from src.ui.startup.process_privileges import ensure_process_privileges
 from src.ui.composition.axis_allocation_composition import build_axis_allocation_selection_service, build_team_report_matching_service
 from src.ui.composition.team_composition import build_team_controller
 from pathlib import Path
+import os
 from src.domain.equipment.loadouts.loadout_management import LoadoutAccount
 from src.services.equipment.loadouts.loadout_management import LoadoutManagementService
 from src.features.inventory.equipment.management.persistence_controller import EquipmentPersistenceController, wait_for_equipment_persistence
@@ -37,6 +42,7 @@ from src.features.accounts.manager import populate_account_combo, show_account_m
 from src.features.settings.page import refresh_account_scoped_settings
 from src.features.settings.updates.controller import CalcUpdateController
 from src.integrations.runtime.global_hotkeys import GlobalHotkeyManager
+from src.integrations.static_catalog.warehouse_staging import WarehouseStaging
 from src.services.components.loader_service import ModPluginLoadingService
 from src.ui.composition.work_mode_composition import (
     initialize_mode_policy,
@@ -107,6 +113,10 @@ class MainWindow(MainWindowLifecycleMixin, MainWindowThemeMixin, MainWindowNavig
         from src.ui.role_suit_matching.controller import RoleSuitMatchingController
         self.role_suit_matching = RoleSuitMatchingController(
             self.app_context, self.text_catalog, self)
+        local_appdata = os.environ.get("LOCALAPPDATA")
+        self._warehouse_staging = WarehouseStaging.for_application(
+            self.app_context.paths.data_root, Path(local_appdata) if local_appdata else None,
+        )
         from src.features.inventory.warehouse.management.management_controller import WarehouseManagementController
         from src.features.inventory.warehouse.management.management_projection import (
             capture_management_input,
@@ -118,6 +128,7 @@ class MainWindow(MainWindowLifecycleMixin, MainWindowThemeMixin, MainWindowNavig
             capture=lambda: capture_management_input(self),
             project=lambda frozen, result, guard: project_management_preview(self, frozen, result, guard),
             settings_changed=lambda: invalidate_management_preview(self),
+            staging=self._warehouse_staging,
         )
         self.setWindowTitle("NTE Drive Calc")
         screen_geo = QApplication.primaryScreen().availableGeometry()
@@ -621,11 +632,6 @@ class MainWindow(MainWindowLifecycleMixin, MainWindowThemeMixin, MainWindowNavig
                 reason="account_not_found",
             )
             return False
-        # 维护取消先于账号 owner.stop；尚未物理退场时不推进索引或部分停用旧账号。
-        if self.native_plugin_update_controller.is_running():
-            self.native_plugin_update_controller.stop()
-            QMessageBox.information(self, resolve_text_catalog(getattr(self, 'text_catalog', None)).render('ui.app.switch_account.qmessagebox_6'), plain_tooltip(resolve_text_catalog(getattr(self, 'text_catalog', None)).render('ui.app.switch_account.qmessagebox_7')))
-            return False
         # 同步bool切换不排队；只由combo拥有可撤销continuation，索引尚未改变。
         if not self.equipment_persistence_controller.request_stop():
             self._equipment_switch_waiting = True
@@ -720,6 +726,8 @@ class MainWindow(MainWindowLifecycleMixin, MainWindowThemeMixin, MainWindowNavig
                 text_catalog=getattr(self, 'text_catalog', None),
             )
 
+_IMPORT_MS = (perf_counter() - _IMPORT_STARTED) * 1000
+
 def run_gui():
     """先确认启动权限，再准备账号，最后把明确依赖交给 Qt 入口。"""
     from src.ui.startup.gui_startup import run_gui as start_gui
@@ -727,8 +735,21 @@ def run_gui():
     # 账号初始化前移除可能阻塞的控制台输出，文件日志仍由账号 owner 管理。
     disable_console_logging()
     ensure_process_privileges()
+    started = perf_counter()
     with prepare_application_runtime() as runtime:
-        start_gui(runtime.context, runtime.theme_settings, lambda: MainWindow(runtime), on_ready=runtime.accept_release)
+        prepared = perf_counter()
+
+        def create_window():
+            building = perf_counter()
+            window = MainWindow(runtime)
+            log_event("INFO", "application.startup_timing", "启动各阶段耗时",
+                      window._application_log_context, import_ms=round(_IMPORT_MS),
+                      runtime_ms=round((prepared - started) * 1000),
+                      qt_ms=round((building - prepared) * 1000),
+                      window_ms=round((perf_counter() - building) * 1000))
+            return window
+
+        start_gui(runtime.context, runtime.theme_settings, create_window, on_ready=runtime.accept_release)
 
 
 if __name__ == "__main__":

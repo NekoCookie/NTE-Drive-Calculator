@@ -22,7 +22,7 @@ class AutoSyncController(QObject):
     preparation_changed = Signal(object)
 
     def __init__(self, *, window, policy, request_check, watcher_factory=GameProcessWatcher,
-                 submit_stop=None, request_enable_preflight=None, text_catalog=None):
+                 submit_stop=None, request_enable_preflight=None, text_catalog=None, handoff=None):
         super().__init__(window)
         self.text_catalog = resolve_text_catalog(text_catalog)
         self.window, self.policy = window, policy
@@ -30,9 +30,11 @@ class AutoSyncController(QObject):
         self._request_enable_preflight = request_enable_preflight
         self._watcher_factory = watcher_factory
         self._submit_stop = submit_stop or self._background
+        self._handoff = handoff
+        self._dps_wait = False
         self._closed = False
-        self._maintenance = False
         self._account_switching = False
+        self._loader_starting = False
         self._started = False
         self._key = None
         self._watcher = None
@@ -93,11 +95,17 @@ class AutoSyncController(QObject):
                 return 'waiting_game_exit' if self._probe.game_running else 'waiting_deployment'
             if self._probe.game_running is False:
                 return 'waiting_game'
-            if not (self._probe.core_available and self._probe.native_inventory.handshake):
+            if not self._native_connected(self._probe):
                 return 'waiting_component'
         elif self.policy.allowed('packet_capture') and self._process is None:
             return 'waiting_game'
         return None
+
+    @staticmethod
+    def _native_connected(probe):
+        inventory = probe.native_inventory
+        return (probe.core_available and inventory.handshake
+                and (not probe.live_loader or (inventory.pipe is True and inventory.supported is True)))
 
     def start(self):
         if self._closed:
@@ -134,6 +142,24 @@ class AutoSyncController(QObject):
                 self._account_switching = False
             if recoverable:
                 self.refresh()
+
+    @contextmanager
+    def suspend_for_loader(self):
+        """进度窗仍处理定时器和检测回调；启动结束前不再拉起或重复收尾同步。"""
+        if self._closed or self._loader_starting or self._account_switching:
+            raise PermissionError()
+        service = self.window._inventory_sync_service
+        self._loader_starting = True
+        try:
+            if service is not None:
+                self.window.invalidate_inventory_sync_notifications()
+                service.request_stop()
+            yield service
+        finally:
+            self._loader_starting = False
+            if (not self._closed and service is not None and service is self.window._inventory_sync_service
+                    and not service.is_running):
+                self.window._stop_inventory_sync()
 
     def observe_probe(self, probe):
         self._probe = probe
@@ -242,10 +268,7 @@ class AutoSyncController(QObject):
         return True
 
     def refresh(self):
-        if self._closed or not self._started or self._account_switching:
-            return
-        if self._maintenance:
-            self.render()
+        if self._closed or not self._started or self._account_switching or self._loader_starting:
             return
         key = self._context()
         if key != self._key:
@@ -261,6 +284,15 @@ class AutoSyncController(QObject):
             if self._dialog is not None:
                 self._dialog.context_changed()
         native = self.policy.allowed("native_sync", automatic=True)
+        self._dps_wait = bool(self._handoff and self.policy.allowed("native_sync")
+                              and not self.window.battle_report_controller.is_running()
+                              and self._handoff(self._submit_stop))
+        if self._dps_wait:
+            if native:
+                self._attempt = None
+                self._stop_inventory()
+            self.render()
+            return
         packet = not self.policy.allowed("native_sync") and self.policy.allowed("packet_capture", automatic=True)
         if not (native or packet):
             self._stop_watcher()
@@ -275,7 +307,7 @@ class AutoSyncController(QObject):
             ready = bool(self._probe_context == key and probe and probe.game_running is not False
                          and not self.policy.settings.pending_cleanup
                          and probe.native_load.files is not False
-                         and probe.core_available and probe.native_inventory.handshake)
+                         and self._native_connected(probe))
             identity = "native"
             if not ready:
                 self._attempt = None
@@ -295,7 +327,7 @@ class AutoSyncController(QObject):
 
     def _stop_inventory(self):
         service = self.window._inventory_sync_service
-        if service is None or self._stopping is service:
+        if service is None or self._stopping is service or self._loader_starting:
             return
         self.window.invalidate_inventory_sync_notifications()
         service.request_stop()
@@ -314,20 +346,6 @@ class AutoSyncController(QObject):
                     pass  # 取消后可能先销毁 Qt 界面；物理收尾仍由旧 owner 完成。
 
         self._submit_stop(finish)
-
-    def suspend_for_plugin_update(self):
-        """GUI 入口只暂停当前 owner；维护结束按已保存开关决定恢复。"""
-        self._maintenance = True
-        self._stop_inventory()
-        self.render()
-
-    def resume_after_plugin_update(self, *, restore=True):
-        self._maintenance = False
-        self._attempt = None
-        self._probe = None
-        self._probe_context = None
-        if restore:
-            self.refresh()
 
     def _stopped(self, result):
         service, error = result
@@ -373,7 +391,7 @@ class AutoSyncController(QObject):
         dialog.deleteLater()
 
     def restart(self):
-        if self._closed or self._maintenance or self._account_switching or self.window.battle_report_controller.is_running():
+        if self._closed or self._account_switching or self.window.battle_report_controller.is_running():
             return
         capability = "native_sync" if self.policy.allowed("native_sync") else "packet_capture"
         if not self.policy.allowed(capability, automatic=True):
@@ -446,21 +464,19 @@ class AutoSyncController(QObject):
             role_detail.setVisible(bool(native and error))
             if native and error:
                 role_detail.setText(error)
-        battle = self.window.battle_report_controller.is_running()
+        battle = self._dps_wait or self.window.battle_report_controller.is_running()
         button = self.window.home_restart_sync_button
         button.setText(resolve_text_catalog(getattr(self, 'text_catalog', None)).render('ui.controllers.render.button') if settings.paused else
                        resolve_text_catalog(getattr(self, 'text_catalog', None)).render('home.page.build_home_page.home_restart_sync_button') if settings.auto_sync_enabled else resolve_text_catalog(getattr(self, 'text_catalog', None)).render('ui.settings.prompt_offline_sync_mode.dialog'))
         button.setToolTip('')
-        button.setEnabled(not self._maintenance and not self._stopping and (not battle or not settings.auto_sync_enabled))
+        button.setEnabled(not self._stopping and (not battle or not settings.auto_sync_enabled))
         hint = ""
         if battle and settings.auto_sync_enabled:
             hint = self._t("home.sync.hint.battle_running", "请先结束战报，再重启同步。")
         self.window.home_sync_action_hint.setText(hint)
         self.window.home_sync_action_hint.setVisible(bool(hint))
         detail = None
-        if self._maintenance:
-            detail = self._t("home.sync.detail.plugin_update", "插件更新中，同步暂时暂停；已保存背包仍可使用。")
-        elif not online:
+        if not online:
             detail = self._t("home.sync.detail.offline", "离线模式，使用已保存背包。")
         elif settings.paused:
             detail = self._t("home.sync.detail.paused", "连接已暂停；点击“恢复自动同步”核对条件，无需重选工作模式。")
@@ -468,6 +484,8 @@ class AutoSyncController(QObject):
             detail = self._t("home.sync.detail.disabled", "自动同步已关闭，已保存背包仍可用于计算。")
         elif self._stopping or self._stop_failed or self._retry_cancelled:
             detail = self._detail or self._t("home.sync.detail.stopping", "正在收尾上次同步，已保存背包仍可用于计算。")
+        elif native and self._dps_wait:
+            detail = self._t("home.sync.detail.dps_battle", "正在为 DPS 战报让出连接，战报结束后自动恢复同步。")
         elif native and battle:
             detail = self._t("home.sync.detail.battle_report", "战报采集中，背包与角色刷新暂时等待，结束后自动恢复。")
         elif native and preparation == 'checking_game':
@@ -488,6 +506,8 @@ class AutoSyncController(QObject):
             detail = (state.message if state and state.phase == "error" else
                       self._t("home.sync.detail.waiting_component", "等待游戏内组件就绪；请进入游戏场景，等待同步完成。") if native else
                       self._detail or self._t("home.sync.detail.preparing_watch", "正在准备背包监听。"))
+        elif native and state.phase == "waiting" and not state.capturing and state.message:
+            detail = state.message
         elif state.capturing and not state.source_snapshot_ready:
             detail = (
                 state.message + "\n" + self._t(
@@ -501,9 +521,7 @@ class AutoSyncController(QObject):
             self.window.home_sync_detail.setText(detail)
         badge = getattr(self.window, "home_sync_badge", None)
         if badge is not None:
-            if self._maintenance:
-                title, tone = '插件更新中', 'active'
-            elif not online or not settings.auto_sync_enabled or settings.paused:
+            if not online or not settings.auto_sync_enabled or settings.paused:
                 title, tone = "同步已关闭", "neutral"
             elif self._stopping:
                 title, tone = "收尾中", "active"
